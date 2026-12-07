@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {_internal as I} from '../index.mjs';
 
-const session={uid:'fixture-account',workToken:'synthetic-work-token',webToken:'synthetic-web-token'};
-const account={source:'kimi-work-desktop',uid:session.uid};
+const session={uid:'fixture-account',workToken:'synthetic-work-token',webToken:'synthetic-web-token',webRefresh:'synthetic-refresh-token',deviceId:'fixture-device-id'};
+const account={source:'kimi-work-desktop',uid:session.uid,access:session.webToken,refresh:session.webRefresh,expires:0};
 const json=x=>Response.json(x);
 const modelPayload={data:[{id:'k3-agent',display_name:'K3',context_length:1000000,supports_image_in:true,
   supports_reasoning:true,reasoningEffortOptions:[{effort:'REASONING_EFFORT_HIGH'}]}]};
@@ -13,23 +13,31 @@ const modelPayload={data:[{id:'k3-agent',display_name:'K3',context_length:100000
 test('desktop import reads only the Work credential origin and supports a redirected agent configuration',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'kimi-work-fixture-'));
   const file=path.join(dir,'config.json');
-  const doc={credentials:{kimiCode:{apiKey:'synthetic-work',baseUrl:I.BASE},kimiWeb:{accessToken:'synthetic-web',userId:'fixture-user'}},
+  const doc={credentials:{kimiCode:{apiKey:'synthetic-work',baseUrl:I.BASE},kimiWeb:{accessToken:'synthetic-web',refreshToken:'synthetic-refresh',userId:'fixture-user'}},
     model:{providers:{'daimon-kimi-code':{baseUrl:'http://127.0.0.1:1234/v1'}}}};
   try{
     fs.writeFileSync(file,JSON.stringify(doc));const raw=fs.readFileSync(file);
-    expect(I.readDesktop(file).workToken).toBe('synthetic-work');
+    fs.mkdirSync(path.join(dir,'runtime','kimi-code','home'),{recursive:true});
+    const deviceFile=path.join(dir,'runtime','kimi-code','home','device_id');
+    fs.writeFileSync(deviceFile,'fixture-device-id\n');
+    expect(I.readDesktop(file)).toMatchObject({workToken:'synthetic-work',webRefresh:'synthetic-refresh',deviceId:'fixture-device-id'});
     expect(fs.readFileSync(file)).toEqual(raw);
+    expect(fs.readFileSync(deviceFile,'utf8')).toBe('fixture-device-id\n');
     doc.credentials.kimiCode.baseUrl='https://api.kimi.com/coding/v1';fs.writeFileSync(file,JSON.stringify(doc));
     expect(()=>I.readDesktop(file)).toThrow();
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-test('sign-in persists an account reference without either actual token',async()=>{
-  const p=I.createPlugin({readSession:()=>session,fetchImpl:async()=>json(modelPayload)});
+test('sign-in imports web credentials without copying the Work API key',async()=>{
+  const p=I.createPlugin({readSession:()=>session,fetchImpl:async(url,init)=>{
+    expect(url).toBe(I.BASE+'/models');
+    expect(init.headers['X-Msh-Device-Id']).toBe(session.deviceId);
+    return json(modelPayload);
+  }});
   const flow=await p.auth.methods[0].authorize(),auth=await flow.callback();
   expect(auth).toMatchObject({type:'success',source:'kimi-work-desktop',uid:session.uid});
   expect(JSON.stringify(auth)).not.toContain(session.workToken);
-  expect(JSON.stringify(auth)).not.toContain(session.webToken);
+  expect(auth).toMatchObject({access:session.webToken,refresh:session.webRefresh});
 });
 
 test('inference always uses the Work gateway and live Work credential, preserving stream, tools and cancellation',async()=>{
@@ -67,7 +75,7 @@ test('models come from Work; usage reports only the shared membership allowance'
   expect(models['k3-agent'].capabilities.input.image).toBe(true);
   const usage=await p.auth.usage(async()=>account);expect(usage.windows).toHaveLength(1);expect(usage.windows[0].used).toBe(42);
   expect(usage.windows[0]).not.toHaveProperty('resetsAt');
-  expect(usage.windows[0].name).toBe('会员共享额度');
+  expect(usage.windows[0].name).toBe('本月');
   expect(calls.find(x=>x.url.endsWith('GetSubscriptionStats')).init.headers.Authorization).toBe('Bearer '+session.webToken);
   expect(calls.every(x=>!x.url.includes('api.kimi.com'))).toBe(true);
 });
@@ -84,7 +92,7 @@ const sessionExpired={"code":"unauthenticated","details":[{"type":"common.error.
 
 test('a stale web sign-in is said on the card and keeps the Work sign-in',async()=>{
   const p=I.createPlugin({readSession:()=>session,fetchImpl:async()=>Response.json(sessionExpired,{status:401})});
-  const u=await p.auth.usage(async()=>account);
+  const u=await p.auth.usage(async()=>({source:account.source,uid:account.uid}));
   expect(u.windows).toEqual([]);expect(u.signIn).toBe('kept');
   expect(u.error).toContain('Kimi 网页登录已过期');
   // magpie's signInGone would mark the account signed out on these words
@@ -95,9 +103,9 @@ test('a stale web sign-in is said on the card and keeps the Work sign-in',async(
 test('a balance with nothing used, its zero left out, reads 0%; no balance is said',async()=>{
   let reply={subscriptionBalance:{expireTime:'2030-01-01T00:00:00Z'}};
   const p=I.createPlugin({readSession:()=>session,fetchImpl:async()=>Response.json(reply)});
-  expect((await p.auth.usage(async()=>account)).windows).toEqual([{name:'会员共享额度',used:0}]);
+  expect((await p.auth.usage(async()=>account)).windows).toEqual([{name:'本月',used:0}]);
   reply={subscription_balance:{amount_used_ratio:0.5}};
-  expect((await p.auth.usage(async()=>account)).windows).toEqual([{name:'会员共享额度',used:50}]);
+  expect((await p.auth.usage(async()=>account)).windows).toEqual([{name:'本月',used:50}]);
   reply={overdrawn:false};
   const u=await p.auth.usage(async()=>account);
   expect(u.windows).toEqual([]);expect(u.error).toContain('subscriptionBalance');
@@ -167,7 +175,7 @@ test('the desktop menu\'s models are listed: a tier model /models leaves out sho
   const calls=[];const p=I.createPlugin({readSession:()=>session,fetchImpl:async(url,init)=>{
     calls.push({url,init});return url===I.CONFIG?json(workConfig):json(modelPayload);}});
   const models=await p.provider.models({models:{}},{auth:account});
-  expect(Object.keys(models)).toEqual(['k3-agent','k3d1-pro','k2d8-preview']);
+  expect(Object.keys(models)).toEqual(['k3-agent','k3d1-pro','k2d8-preview','k3d1-pro-fast']);
   expect(models['k3d1-pro']).toMatchObject({id:'k3d1-pro',name:'Kimi K3.1 Pro',api:{id:'k3d1-pro',url:I.BASE},limit:{context:262144}});
   expect(models['k3d1-pro'].capabilities).toMatchObject({reasoning:true,attachment:true});
   // supportEfforts' "off" is the desktop's REASONING_EFFORT_NONE.
@@ -182,14 +190,14 @@ test('the desktop menu\'s models are listed: a tier model /models leaves out sho
 });
 
 test('the menu is read in the proto\'s own field names too',()=>{
-  expect(Object.keys(I.workConfigRows(snake(workConfig)))).toEqual(['k3-agent','k3d1-pro','k2d8-preview']);
+  expect(Object.keys(I.workConfigRows(snake(workConfig)))).toEqual(['k3-agent','k3d1-pro','k2d8-preview','k3d1-pro-fast']);
   expect(I.workConfigRows(snake(workConfig))['k3d1-pro'].name).toBe('Kimi K3.1 Pro');
 });
 
 test('either list failing leaves the other; both failing throws so the last good list stays',async()=>{
   const run=f=>I.createPlugin({readSession:()=>session,fetchImpl:f}).provider.models({models:{}},{auth:account});
   expect(Object.keys(await run(async url=>url===I.CONFIG?new Response('{}',{status:500}):json(modelPayload)))).toEqual(['k3-agent']);
-  expect(Object.keys(await run(async url=>url===I.CONFIG?json(workConfig):new Response('{}',{status:502})))).toEqual(['k3-agent','k3d1-pro','k2d8-preview']);
+  expect(Object.keys(await run(async url=>url===I.CONFIG?json(workConfig):new Response('{}',{status:502})))).toEqual(['k3-agent','k3d1-pro','k2d8-preview','k3d1-pro-fast']);
   await expect(run(async()=>new Response('{}',{status:502}))).rejects.toThrow();
   await expect(run(async url=>url===I.CONFIG?json({models:[]}):new Response('{}',{status:502}))).rejects.toThrow();
 });
@@ -256,4 +264,76 @@ test('a menu the web sign-in can\'t get is asked again without it, so K3.1 Pro i
       if(url!==I.CONFIG)return json(modelPayload);seen.push(init.headers);return json(deskMenu);}}).provider.models({models:{}},{auth:account});
     expect(seen.length).toBe(1);expect(logged).toEqual([]);
   } finally {console.warn=warn;}
+});
+
+const speedMenu={models:[
+  {requestParams:{modelId:'k3d1-agent'},speedOptions:[{speedValue:'standard',available:true},{speedValue:'fast',available:true,minMembershipLevel:'LEVEL_INTERMEDIATE'}]},
+  {requestParams:{modelId:'k3-agent'}},
+  {requestParams:{modelId:'k2d8-preview'},speedOptions:[{speedValue:'standard',available:true},{speedValue:'fast',available:false}]},
+  {requestParams:{modelId:'k9-agent'},speedOptions:[{speedValue:'fast',minMembershipLevel:'LEVEL_INTERMEDIATE'}]},
+  {requestParams:{modelId:'k8-agent'},speedOptions:[{speedValue:'fast',available:true}]},
+  {requestParams:{modelId:'k8-agent-fast'}},
+  {requestParams:{modelId:'k7-agent-fast'},speedOptions:[{speedValue:'fast',available:true}]},
+]};
+
+test('only a fast speed the menu says is available is offered, as a tier and a row of its own',async()=>{
+  const rows=I.workConfigRows(speedMenu);
+  expect(rows['k3d1-agent'].serviceTiers).toEqual(['priority']);
+  expect(rows['k3d1-agent'].fast).toBeUndefined();
+  expect(rows['k3d1-agent-fast']).toMatchObject({id:'k3d1-agent-fast',name:'k3d1-agent Fast',api:{id:'k3d1-agent-fast'},fastOf:'k3d1-agent'});
+  expect(rows['k3d1-agent-fast'].serviceTiers).toBeUndefined();
+  // None said, as the menu without a sign-in; said no; no fast at all.
+  for(const id of ['k9-agent','k2d8-preview','k3-agent']) {
+    expect(rows[id].serviceTiers).toBeUndefined();
+    expect(rows[id+'-fast']).toBeUndefined();
+  }
+  // A model Kimi itself calls <id>-fast keeps its row.
+  expect(rows['k8-agent-fast'].fastOf).toBeUndefined();
+  expect(Object.fromEntries(I.fastIds(rows))).toEqual({'k3d1-agent':'k3d1-agent','k3d1-agent-fast':'k3d1-agent','k8-agent':'k8-agent',
+    'k7-agent-fast':'k7-agent-fast','k7-agent-fast-fast':'k7-agent-fast'});
+  const p=I.createPlugin({readSession:()=>session,fetchImpl:async url=>String(url).includes('DescribeKimiWorkConfig')?json(speedMenu)
+    :json({data:[{id:'k3d1-agent',display_name:'K3.1',context_length:262144}]})});
+  const models=await p.provider.models({},{auth:account});
+  expect(models['k3d1-agent'].serviceTiers).toEqual(['priority']);
+});
+
+test('the menu is asked with the sign-in magpie renews, not the desktop\'s own',async()=>{
+  const seen=[];
+  const p=I.createPlugin({readSession:()=>({...session,webToken:'expired-desktop-token'}),fetchImpl:async(url,init)=>{
+    if(String(url).includes('DescribeKimiWorkConfig')){seen.push(init.headers.Authorization);return json(speedMenu);}
+    return json(modelPayload);}});
+  await p.provider.models({},{auth:account});
+  expect(seen).toEqual(['Bearer '+account.access]);
+});
+
+test('the header goes only with a model the account has fast on; any other request is unchanged',async()=>{
+  const calls=[];let menus=0;
+  const p=I.createPlugin({readSession:()=>session,fetchImpl:async(url,init)=>{
+    if(String(url).includes('DescribeKimiWorkConfig')){menus++;return json(speedMenu);}
+    calls.push(init);return json({});}});
+  const loader=await p.auth.loader(async()=>account);
+  const send=async body=>{await loader.fetch(I.BASE+'/chat/completions',{method:'POST',body});const c=calls.at(-1);return {body:c.body,speed:c.headers.get('X-Kimi-Model-Speed')};};
+  // No model list read yet, as after a restart: the menu is read for it, once.
+  for(const tier of ['priority','fast'])
+    expect(await send(JSON.stringify({model:'k3d1-agent',service_tier:tier}))).toEqual({body:'{"model":"k3d1-agent"}',speed:'fast'});
+  expect(await send('{"model":"k3d1-agent-fast"}')).toEqual({body:'{"model":"k3d1-agent"}',speed:'fast'});
+  expect(menus).toBe(1);
+  // A model of Kimi's own that ends in -fast keeps its name.
+  expect(await send('{"model":"k7-agent-fast","service_tier":"priority"}')).toEqual({body:'{"model":"k7-agent-fast"}',speed:'fast'});
+  for(const body of ['{"model":"k3d1-agent","service_tier":"default"}','{"model":"k3d1-agent"}','{"note":"service_tier"}',
+    '{"model":"k3-agent","service_tier":"priority"}','{"model":"k9-agent","service_tier":"priority"}','{"model":"k2d8-preview-fast"}',
+    '{"model":"k8-agent-fast"}','{"model":"k7-agent-fast"}','{"model":"someone-elses-fast"}'])
+    expect(await send(body)).toEqual({body,speed:null});
+});
+
+test('a menu that can\'t be read leaves fast off and the request as it is',async()=>{
+  const calls=[];
+  const p=I.createPlugin({readSession:()=>session,fetchImpl:async(url,init)=>{
+    if(String(url).includes('DescribeKimiWorkConfig'))return new Response('{}',{status:500});
+    calls.push(init);return json({});}});
+  const loader=await p.auth.loader(async()=>account);
+  const body='{"model":"k3d1-agent","service_tier":"priority"}';
+  await loader.fetch(I.BASE+'/chat/completions',{method:'POST',body});
+  expect(calls[0].body).toBe(body);
+  expect(calls[0].headers.get('X-Kimi-Model-Speed')).toBeNull();
 });

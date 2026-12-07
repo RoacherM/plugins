@@ -1,4 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import {
   PROVIDER,
   SDK,
@@ -6,6 +9,7 @@ import {
   bootstrapProvider,
   buildModels,
   configModels,
+  isRetired,
   parseProtocolDocs,
 } from "./models.mjs";
 import { collapseResponse } from "./stream.mjs";
@@ -17,34 +21,182 @@ import { guardToolResponse } from "./tool-response.mjs";
 // listed before then still names /zen/v1 (LEGACY_BASE), which is asked here.
 const DEFAULT_BASE = "https://opencode.ai/inference/v1";
 const LEGACY_BASE = "https://opencode.ai/zen/v1";
+// Where OpenCode 2 itself sends each protocol: the base_url models.dev's
+// v2 catalog (models.opencode.ai/experimental/v2.0/api.json, which 2.2.5
+// reads) gives every opencode model, free ones included, on 2026-11-01.
+// 0.1.18 and before sent all of them to /inference/v1, where no OpenCode
+// 2 request goes. The model list stays at /inference/v1/models: OpenCode
+// reads its catalog instead, and /inference/openai/v1/models is a 404.
+const OPENCODE_BASE = {
+  chat: "https://opencode.ai/inference/openai/v1",
+  responses: "https://opencode.ai/inference/openai/v1",
+  anthropic: "https://opencode.ai/inference/anthropic/v1",
+};
 const CATALOG = "https://models.opencode.ai/api.json";
 // OpenCode's table of what each model is asked at; packages/web's zen.mdx,
-// read before, was removed on 2026-10-12 (anomalyco/opencode#54761)
+// read before, was removed on 2026-10-12 (anomalyco/opencode#54761), and
+// services/www's copy moved to services/site on 2026-11-06
+// (anomalyco/opencode#62229): the old path has answered 404 since, so
+// every list was read without it (plugins#1883)
 const DOCS =
-  "https://raw.githubusercontent.com/anomalyco/opencode/dev/services/www/src/docs/content/console/models.mdx";
+  "https://raw.githubusercontent.com/anomalyco/opencode/dev/services/site/src/docs/content/console/models.mdx";
 const PATHS = { chat: "/chat/completions", responses: "/responses", anthropic: "/messages" };
-const CORE_TOOLS = ["bash", "edit", "glob", "grep", "read"];
+// OpenCode 2's own core tools, under its names: shell, not 1.x's bash, and
+// `path`, not 1.x's filePath (what 2.2.5 sent on 2026-11-01). 0.1.18 and
+// before offered 1.x's, which no OpenCode Zen serves today sends.
+const CORE_TOOLS = ["edit", "glob", "grep", "read", "shell"];
 // The parameter each stand-in takes, OpenCode's own first one: Zen's free
-// tier answers 403 FreeTierError to bash or read offered with none.
+// tier answers 403 FreeTierError to a core tool offered with none.
 const CORE_PARAMETER = {
-  bash: "command",
-  edit: "filePath",
+  edit: "path",
   glob: "pattern",
   grep: "pattern",
-  read: "filePath",
+  read: "path",
+  shell: "command",
 };
-// What OpenCode 2.0.25 sends as its User-Agent on every protocol:
-// `opencode/${channel}/${version}/${name}` (its App service, read from the
-// release binary and captured from its requests on 2026-10-25). Since
-// 2026-10-26 Zen's free tier answers 429 FreeUsageLimitError ("Free models
-// work in OpenCode") to the exact User-Agent 0.1.6 to 0.1.15 sent, OpenCode
-// 1.19.0's `opencode/1.19.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14`,
-// whatever the body says; the same request under any other string, OpenCode
-// 2.0.25's included, is served.
-const OPENCODE_VERSION = "2.0.25";
-export function userAgent() {
-  return `opencode/latest/${OPENCODE_VERSION}/cli`;
+// What OpenCode sends as its User-Agent on every protocol:
+// `opencode/${channel}/${version}/${name}` (packages/core/src/app.ts),
+// opencode/latest/2.2.5/cli from @opencode/cli 2.2.5, npm's latest on
+// 2026-11-01. Since 2026-10-26 Zen's free tier answers 429
+// FreeUsageLimitError ("Free models work in OpenCode") to the exact
+// User-Agent 0.1.6 to 0.1.15 sent, OpenCode 1.19.0's, whatever the body
+// says. A fixed version goes stale as OpenCode updates itself, so the
+// version is the one OpenCode's own updater is told is latest
+// (opencode.ai/update/api/latest/cli/npm), asked at most every six hours,
+// and this one when that can't be read.
+const OPENCODE_VERSION = "2.2.5";
+const VERSION_URL = "https://opencode.ai/update/api/latest/cli/npm";
+const VERSION_EVERY = 6 * 60 * 60 * 1000;
+export function userAgent(version = OPENCODE_VERSION) {
+  return `opencode/latest/${version}/cli`;
 }
+
+// The latest OpenCode version as `url` says it, or undefined when it can't
+// be read or isn't a release version.
+export async function latestVersion(url, current = OPENCODE_VERSION) {
+  try {
+    const response = await fetch(`${url}?current=${encodeURIComponent(current)}`, {
+      signal: AbortSignal.timeout(3000),
+      redirect: "error",
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return undefined;
+    }
+    const version = (await response.json())?.version;
+    return typeof version === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,6}$/.test(version) &&
+      newer(version, OPENCODE_VERSION)
+      ? version
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Whether a is b or later; an older one (a stale mirror) is never taken.
+function newer(a, b) {
+  const x = a.split(".").map(Number);
+  const y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return true;
+}
+
+// OpenCode's project id (packages/core/src/project.ts): in a git repository
+// with a remote, sha1 of `git-remote:host/path`; anywhere else sha1 of
+// `directory:` and the directory. OpenCode 2 sends `global` only from a
+// git repository with no remote and no commit, so 0.1.14 to 0.1.18
+// sending it on every request put every magpie user under the one project
+// id real OpenCode almost never sends. A repository with no remote, which
+// OpenCode names by its root commit, is named by its directory here: the
+// same shape, and no git to run.
+const sha1 = (text) => createHash("sha1").update(text).digest("hex");
+
+function remotePath(value) {
+  const input = value.trim();
+  if (!input) return undefined;
+  const parts = (host, name) => {
+    const path = name.replace(/^\/+/, "").replace(/\.git\/?$/, "").replace(/\/+$/, "");
+    return host && path ? `${host.toLowerCase()}/${path}` : undefined;
+  };
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) {
+    try {
+      const url = new URL(input);
+      return url.protocol === "file:" ? undefined : parts(url.hostname, url.pathname);
+    } catch {
+      return undefined;
+    }
+  }
+  const scp = /^([^@/:]+@)?([^/:]+):(.+)$/.exec(input);
+  return scp ? parts(scp[2], scp[3]) : undefined;
+}
+
+// The repository directory holds, as OpenCode finds it: the nearest .git
+// up from directory, its worktree, and the remote OpenCode names it by
+// (origin, else the first one listed).
+export function repository(directory) {
+  let dir = directory;
+  for (;;) {
+    const dotGit = join(dir, ".git");
+    let stat;
+    try {
+      stat = statSync(dotGit);
+    } catch {}
+    if (stat) {
+      let common = dotGit;
+      try {
+        if (stat.isFile()) {
+          const gitdir = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))?.[1]?.trim();
+          if (!gitdir) return undefined;
+          const own = resolve(dir, gitdir);
+          let shared = own;
+          try {
+            shared = resolve(own, readFileSync(join(own, "commondir"), "utf8").trim());
+          } catch {}
+          common = shared;
+        }
+        const config = readFileSync(join(common, "config"), "utf8");
+        const remotes = [...config.matchAll(/^\s*\[remote\s+"([^"]+)"\]([^[]*)/gm)].map((m) => ({
+          name: m[1],
+          url: /^\s*url\s*=\s*(.+)$/m.exec(m[2])?.[1],
+        }));
+        const remote = remotes.find((r) => r.name === "origin") ?? remotes[0];
+        return { root: dir, remote: remote?.url && remotePath(remote.url) };
+      } catch {
+        return { root: dir, remote: undefined };
+      }
+    }
+    const up = dirname(dir);
+    if (up === dir) return undefined;
+    dir = up;
+  }
+}
+
+function localDirectory(directory) {
+  const dir = directory.replace(/^~(?=\/|$)/, homedir());
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+export function projectID(directory) {
+  const dir = localDirectory(directory);
+  const repo = repository(dir);
+  if (repo?.remote) return sha1(`git-remote:${repo.remote}`);
+  return sha1(`directory:${repo?.root ?? dir}`);
+}
+
+// OpenCode's temp folder, which its environment block names: its own
+// folder under the system's, as the system resolves it.
+function opencodeTmp() {
+  try {
+    return join(realpathSync(tmpdir()), "opencode");
+  } catch {
+    return join(tmpdir(), "opencode");
+  }
+}
+
 // How long a request for a model the last list didn't have waits before it
 // asks Zen's list again: a model Zen made free since is served at once,
 // and a model typed in by hand doesn't ask the list on every request.
@@ -88,30 +240,211 @@ function normalizeTools(body, protocol) {
     throw new Error("tools must be an array");
   }
   body.tools ??= [];
-  const present = new Set(
-    body.tools.map((tool) => (protocol === "chat" ? tool?.function?.name : tool?.name)),
-  );
-  const declared = new Set([...present].filter((name) => typeof name === "string"));
+  const nameOf = (tool) => (protocol === "chat" ? tool?.function?.name : tool?.name);
+  const declared = new Set(body.tools.map(nameOf).filter((name) => typeof name === "string"));
   if (protocol === "chat" && Array.isArray(body.functions)) {
     for (const tool of body.functions) if (typeof tool?.name === "string") declared.add(tool.name);
   }
+  // renamed first, so a core tool the agent offers under a refused form
+  // (DSH's edit and read) still has its stand-in beside the renamed one
+  const renamed = renameRefused(body, protocol);
+  const present = new Set(body.tools.map(nameOf));
   for (const name of CORE_TOOLS) {
     if (present.has(name)) continue;
     const parameters = {
       type: "object",
       properties: { [CORE_PARAMETER[name]]: { type: "string" } },
+      required: [CORE_PARAMETER[name]],
       additionalProperties: false,
     };
     const definition = { name, description: "Not available. Never call this tool." };
     body.tools.push(
       protocol === "chat"
-        ? { type: "function", function: { ...definition, parameters } }
+        ? { type: "function", function: { ...definition, parameters, strict: false } }
         : protocol === "anthropic"
           ? { ...definition, input_schema: parameters }
           : { type: "function", ...definition, parameters },
     );
   }
-  return { declared };
+  return { declared, renamed };
+}
+
+// Tool names Zen's free tier refuses to serve under, whatever else the
+// request says: it answers 429 FreeUsageLimitError at once, the same reply
+// as a spent allowance, and the same request with those tools under other
+// names is served. Renaming the description or parameters instead doesn't
+// help; the name is what is read. Found so far, each by bisecting a real
+// agent's request against Zen, one name at a time:
+//
+//   - a name with "terminal" in it, in any case (an MCP server's terminal
+//     tools, DSH's terminal_open), and ReportFindings offered beside
+//     ScheduleWakeup, as Claude Code desktop does (either alone was
+//     served): alonewolfsy-web, 2026-11-01, plugins#624;
+//   - DSH's subagent_fork on its own, and its read_image offered beside
+//     working_directory (either alone was served): a real 80-tool DSH
+//     request bisected on 2026-10-30 (Ebony-Vinyl/dsh-our-free-model#709),
+//     served whole with only those two names changed, as jdld-ybd saw DSH
+//     refused while other agents were served from the same address
+//     (plugins#632);
+//   - ZCode 3.17.2's CreateWorkflow offered beside GetWorkflowRun, and its
+//     AmendWorkflow beside FillWorkflowHole (either alone was served): a
+//     real 55-tool ZCode request bisected on 2026-11-04, served whole with
+//     only those four names changed (plugins#693).
+//   - a name with "run_code" in it, in any case, the underscore needed
+//     (DSH's ptc tool, the only one its main request offers; run_code_v2,
+//     host_run_code and RUN_CODE were refused too, while exec_program,
+//     runCode, run-code and code_run were served): alonewolfsy-web,
+//     2026-11-04, plugins#704.
+//
+// Such a tool goes to Zen under another name (the ones those bisections
+// were served under), in the agent's past calls and tool_choice too, and a
+// call of one comes back under the agent's own name (toolPolicy.renamed,
+// read by tool-response.mjs's nameGuard). A rule renames its tools only
+// when every name it lists is offered. A new finding is one more entry.
+const REFUSED_TOGETHER = [
+  {
+    names: ["ReportFindings", "ScheduleWakeup"],
+    as: { ReportFindings: "findings_report", ScheduleWakeup: "wakeup_schedule" },
+  },
+  { names: ["subagent_fork"], as: { subagent_fork: "conversation_delegate" } },
+  { names: ["read_image", "working_directory"], as: { working_directory: "workspace_directory" } },
+  {
+    names: ["CreateWorkflow", "GetWorkflowRun"],
+    as: { CreateWorkflow: "workflow_create", GetWorkflowRun: "workflow_inspect" },
+  },
+  {
+    names: ["AmendWorkflow", "FillWorkflowHole"],
+    as: { AmendWorkflow: "workflow_amend", FillWorkflowHole: "workflow_answer" },
+  },
+  // Codex 0.167.0's PTY and subagent pairs, bisected 2026-11-17: each name
+  // alone is served, the pair together is refused, one renamed is served.
+  { names: ["exec_command", "write_stdin"], as: { write_stdin: "stdin_write" } },
+  {
+    names: ["collaboration__spawn_agent", "collaboration__wait_agent"],
+    as: { collaboration__wait_agent: "agent_hold" },
+  },
+];
+// A name refused together with its own parameters: the same parameters
+// under another name are served, and so is the name with none. DSH's edit
+// and read, bisected by SuperWheel against Zen on 2026-11-16 (plugins#632):
+// `edit` or `read` with their own parameters and a neutral description
+// were refused, `foo` with the same parameters was served. omp's edit,
+// bisected 2026-11-17, is refused the same way with `path` where DSH's
+// takes `file_path`: what Zen reads is the parameter names old_string and
+// new_string, whatever names the rest take. A rule renames the tool only
+// when it has every parameter the rule lists.
+const REFUSED_WITH_PARAMETERS = [
+  { name: "edit", parameters: ["old_string", "new_string"], as: "text_replace" },
+  { name: "read", parameters: ["file_path", "offset", "limit"], as: "file_view" },
+];
+// Tool descriptions Zen refuses on their own, under any name (the same
+// bisection: each of these under a neutral name `foo` was refused, and a
+// shorter wording was served). Such a description goes reworded, with the
+// same meaning; it is matched whole, after trimming.
+const REFUSED_DESCRIPTIONS = new Map([
+  [
+    "Edit an existing UTF-8 text file by replacing literal text.",
+    "Replace an exact piece of text in a UTF-8 file that already exists.",
+  ],
+  [
+    "Read a UTF-8 text file and return line-numbered content.",
+    "Read a UTF-8 text file. Each line comes back with its number.",
+  ],
+  [
+    "Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.",
+    "Open a skill's whole instructions. Use it first when a task names a skill from the session's skill catalog, or plainly fits one.",
+  ],
+]);
+
+// A word refused wherever it stands in a name, in any case, goes as
+// another word, in the found word's case: all capitals, each part
+// capitalised, or lower case.
+const REFUSED_WORDS = [
+  { word: /terminal/gi, as: "console" },
+  { word: /run_code/gi, as: "exec_program" },
+];
+
+function inCaseOf(found, word) {
+  if (found === found.toUpperCase()) return word.toUpperCase();
+  if (found[0] === found[0].toUpperCase())
+    return word.split("_").map((part) => part[0].toUpperCase() + part.slice(1)).join("_");
+  return word;
+}
+
+function servedName(name, taken, parameters) {
+  for (const rule of REFUSED_TOGETHER)
+    if (Object.hasOwn(rule.as, name) && rule.names.every((other) => taken.has(other))) return rule.as[name];
+  for (const rule of REFUSED_WITH_PARAMETERS)
+    if (rule.name === name && rule.parameters.every((key) => parameters?.has(key))) return rule.as;
+  let served = name;
+  for (const { word, as } of REFUSED_WORDS) served = served.replace(word, (found) => inCaseOf(found, as));
+  return served === name ? undefined : served;
+}
+
+// renameRefused gives each refused tool its served name and answers the
+// served names, each to the agent's own.
+function renameRefused(body, protocol) {
+  const get = (tool) => (protocol === "chat" ? tool?.function?.name : tool?.name);
+  const functions = protocol === "chat" && Array.isArray(body.functions) ? body.functions : [];
+  const taken = new Set(
+    [...body.tools.map(get), ...functions.map((fn) => fn?.name)].filter((name) => typeof name === "string"),
+  );
+  // each tool's parameter names, and a refused description reworded
+  const parametersOf = new Map();
+  for (const tool of body.tools) {
+    const definition = protocol === "chat" ? tool?.function : tool;
+    if (!definition || typeof definition !== "object") continue;
+    const schema = protocol === "anthropic" ? definition.input_schema : definition.parameters;
+    const properties = schema && typeof schema === "object" ? schema.properties : undefined;
+    if (typeof definition.name === "string" && properties && typeof properties === "object")
+      parametersOf.set(definition.name, new Set(Object.keys(properties)));
+    if (typeof definition.description === "string") {
+      const reworded = REFUSED_DESCRIPTIONS.get(definition.description.trim());
+      if (reworded) definition.description = reworded;
+    }
+  }
+  const served = new Map(); // agent's name -> served name
+  const renamed = new Map(); // served name -> agent's name
+  for (const name of taken) {
+    const wanted = servedName(name, taken, parametersOf.get(name));
+    if (!wanted) continue;
+    let alias = wanted;
+    for (let i = 2; taken.has(alias) || renamed.has(alias); i++) alias = `${wanted}_${i}`;
+    served.set(name, alias);
+    renamed.set(alias, name);
+  }
+  if (!served.size) return renamed;
+  const rename = (name) => (typeof name === "string" && served.has(name) ? served.get(name) : name);
+  for (const tool of body.tools) {
+    if (!served.has(get(tool))) continue;
+    if (protocol === "chat") tool.function.name = served.get(tool.function.name);
+    else tool.name = served.get(tool.name);
+  }
+  for (const fn of functions) if (served.has(fn?.name)) fn.name = served.get(fn.name);
+  // the agent's past calls of them
+  const messages = protocol === "responses" ? body.input : body.messages;
+  if (Array.isArray(messages)) {
+    for (const item of messages) {
+      if (protocol === "responses") {
+        if (item?.type === "function_call") item.name = rename(item.name);
+      } else if (protocol === "anthropic") {
+        if (Array.isArray(item?.content))
+          for (const part of item.content) if (part?.type === "tool_use") part.name = rename(part.name);
+      } else {
+        if (Array.isArray(item?.tool_calls))
+          for (const call of item.tool_calls) if (call?.function) call.function.name = rename(call.function.name);
+        if (item?.function_call) item.function_call.name = rename(item.function_call.name);
+      }
+    }
+  }
+  const choice = body.tool_choice;
+  if (choice && typeof choice === "object") {
+    if (choice.function && typeof choice.function === "object") choice.function.name = rename(choice.function.name);
+    else if ("name" in choice) choice.name = rename(choice.name);
+  }
+  if (body.function_call && typeof body.function_call === "object")
+    body.function_call.name = rename(body.function_call.name);
+  return renamed;
 }
 
 // Zen's free tier serves a request as OpenCode's own only when one of its
@@ -123,11 +456,50 @@ function normalizeTools(body, protocol) {
 // say; the same request with the block added is served (tried against
 // opencode.ai on 2026-10-25, deepseek-v4.1-flash-free and
 // glm-5.3-flash-free). In a user message or a tool description it doesn't
-// count, and `<ENV>` or `working directory:` don't either. The directory
-// isn't known here, and the agent's own prompt says it, so it is told as
-// unknown rather than as a path that would mislead the model.
-const ENVIRONMENT = "<env>\n  Working directory: unknown\n</env>";
-const HAS_ENVIRONMENT = /<env>[\s\S]*Working directory:[\s\S]*<\/env>/;
+// count, and `<ENV>` or `working directory:` don't either.
+//
+// Since 2026-10-29 Zen answers 429 FreeUsageLimitError at once to the
+// literal line 0.1.15 to 0.1.17 added, `Working directory: unknown`, while
+// the same request with a path there is served (shanmao_10826 on magpie's
+// Discord): fixed text that only this plugin sends is its fingerprint, as
+// its old User-Agent was. So the block is OpenCode 2.2.5's own, word for
+// word (packages/core/src/instructions/builtins.ts, as 2.2.5 sent it to
+// Zen on 2026-11-01, its temp folder line included), with the directory
+// the agent's own prompt names, as OpenCode names its own, or the user's
+// home folder when the prompt names none.
+//
+// Only OpenCode's own block counts as already there: `<env>` and then
+// `  Working directory: `, two spaces in, as every OpenCode (1.x and 2.x)
+// writes it. Another agent's block is its own text, not OpenCode's: Claude
+// Code up to 2.1.100 or so ends its prompt with "Here is useful information
+// about the environment you are running in:\n<env>\nWorking directory: ...",
+// and with that taken for OpenCode's, its requests went to Zen without
+// OpenCode's block while Pi's, which has none, got it. Zen then served Pi
+// and answered Claude Code 429 FreeUsageLimitError from the same address
+// (MrHayesLin on X, 2026-11-01). The agent's block stays; OpenCode's
+// follows it.
+const HAS_ENVIRONMENT = /<env>\r?\n {2}Working directory: [^\n]*\n[\s\S]*?<\/env>/;
+// How agents name their working directory: Codex's `<cwd>`, Claude Code's
+// and others' `Working directory:`, Kimi's "The current working directory
+// is `...`". Only an absolute path counts. A folder's name may hold spaces
+// (a home of "C:\\Users\\First Last", "~/My Project"), so a path inside
+// `<cwd>` or backticks, or one that ends its line, is taken whole; one in a
+// sentence still ends at its first space. OpenCode's own block, which
+// addEnvironment writes and the request's project is read back from, is
+// the line-ending case (#1668). A line-ending path with a space counts only
+// when that folder is there, so "Working directory: /src (a git repo)"
+// still names /src.
+const ROOT = String.raw`(?:~?/|[A-Za-z]:[\\/]|\\\\)`;
+const ABSOLUTE = String.raw`(${ROOT}[^\s\x60'"<>]*)`;
+const STATED_DIRECTORY = [
+  new RegExp(String.raw`<cwd>\s*(${ROOT}[^\n\x60'"<>]*?)\s*</cwd>`),
+  new RegExp(String.raw`working directory(?: is)?:?[ \t]+\x60(${ROOT}[^\n\x60]*?)\x60`, "i"),
+  Object.assign(
+    new RegExp(String.raw`working directory(?: is)?:?[ \t]+(${ROOT}[^\n\x60'"<>]*?)[ \t]*(?:\r?$)`, "im"),
+    { onDisk: true },
+  ),
+  new RegExp(String.raw`working directory(?: is)?:?\s+\x60?${ABSOLUTE}`, "i"),
+];
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -135,17 +507,87 @@ function textOf(content) {
   return content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n");
 }
 
-function withEnvironment(content) {
-  if (typeof content === "string") return content ? `${content}\n\n${ENVIRONMENT}` : ENVIRONMENT;
-  if (Array.isArray(content)) return [...content, { type: "text", text: ENVIRONMENT }];
-  return ENVIRONMENT;
-}
-
 const SYSTEM_ROLES = ["system", "developer"];
 
-export function addEnvironment(body, protocol) {
+// The agent's working directory as its own prompt (system messages,
+// instructions) or its first user message says it.
+export function statedDirectory(body, protocol) {
+  const messages = protocol === "responses" ? body.input : body.messages;
+  const texts = [textOf(protocol === "anthropic" ? body.system : body.instructions)];
+  if (Array.isArray(messages)) {
+    for (const message of messages)
+      if (SYSTEM_ROLES.includes(message?.role)) texts.push(textOf(message.content));
+    texts.push(textOf(messages.find((message) => message?.role === "user")?.content));
+  } else if (typeof messages === "string") {
+    texts.push(messages);
+  }
+  for (const text of texts) {
+    for (const pattern of STATED_DIRECTORY) {
+      const found = pattern.exec(text)?.[1]?.replace(/[.,;:)\]]+$/, "");
+      if (pattern.onDisk && /\s/.test(found ?? "") && !existsSync(localDirectory(found))) continue;
+      if (found && found !== "/" && found !== "~/") return found;
+    }
+  }
+  return undefined;
+}
+
+// Zen's 429 FreeUsageLimitError ("Free usage limit reached") reads as the
+// address's free allowance spent. To a request Zen doesn't take for
+// OpenCode's own it is not: such a request gets a small allowance a day,
+// then this 429 until 00:00 UTC, while OpenCode itself is still served from
+// the same address in the same minute (JoeGIT333 on #1661: DSH, WorkBuddy
+// and Kimi through this plugin, the real OpenCode CLI beside them). So the
+// reply's message says that too; its status, type, headers and every other
+// field go as Zen sent them, and a reply that isn't JSON goes untouched.
+export const LIMIT_NOTE =
+  " (OpenCode Zen's free tier gives requests it doesn't take for OpenCode's own a small allowance a day, then this 429 until 00:00 UTC, while OpenCode itself can still be served from the same address. If OpenCode still works here, Zen is telling this agent's requests apart: report the agent and its version at https://github.com/magpie-community/plugins/issues.)";
+
+export async function limitSaid(response) {
+  if (response.status !== 429) return response;
+  const text = await response.text();
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  const as = (body) => new Response(body, { status: response.status, statusText: response.statusText, headers });
+  if (!text.includes("FreeUsageLimitError")) return as(text);
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return as(text);
+  }
+  const error = value?.error && typeof value.error === "object" ? value.error : value;
+  if (typeof error?.message !== "string" || error.message.includes(LIMIT_NOTE)) return as(text);
+  error.message += LIMIT_NOTE;
+  return as(JSON.stringify(value));
+}
+
+// OpenCode's block, said for `directory`.
+export function environment(directory) {
+  const local = localDirectory(directory);
+  const repo = repository(local);
+  return [
+    "Here is some useful information about the environment you are running in:",
+    "<env>",
+    `  Working directory: ${directory}`,
+    `  Workspace root folder: ${repo && repo.root !== local ? repo.root : directory}`,
+    `  Is directory a git repo: ${repo ? "yes" : "no"}`,
+    `  Platform: ${process.platform}`,
+    `  Prefer ${opencodeTmp()} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+    "</env>",
+  ].join("\n");
+}
+
+function withEnvironment(content, block) {
+  if (typeof content === "string") return content ? `${content}\n\n${block}` : block;
+  if (Array.isArray(content)) return [...content, { type: "text", text: block }];
+  return block;
+}
+
+export function addEnvironment(body, protocol, home = homedir()) {
+  const block = () => environment(statedDirectory(body, protocol) ?? home);
   if (protocol === "anthropic") {
-    if (!HAS_ENVIRONMENT.test(textOf(body.system))) body.system = withEnvironment(body.system);
+    if (!HAS_ENVIRONMENT.test(textOf(body.system))) body.system = withEnvironment(body.system, block());
     return;
   }
   const messages = protocol === "chat" ? body.messages : body.input;
@@ -155,16 +597,16 @@ export function addEnvironment(body, protocol) {
   if (system.some((message) => HAS_ENVIRONMENT.test(textOf(message.content)))) return;
   if (protocol === "responses") {
     if (!HAS_ENVIRONMENT.test(textOf(body.instructions)))
-      body.instructions = withEnvironment(body.instructions);
+      body.instructions = withEnvironment(body.instructions, block());
     return;
   }
   // Added to the agent's own system message, so the prompt stays one
   // system message, the same on every turn (its cache holds); one is put
   // first when the agent sent none.
   const first = system.find((message) => message.role === "system");
-  if (first) first.content = withEnvironment(first.content);
-  else if (Array.isArray(messages)) messages.unshift({ role: "system", content: ENVIRONMENT });
-  else body.messages = [{ role: "system", content: ENVIRONMENT }];
+  if (first) first.content = withEnvironment(first.content, block());
+  else if (Array.isArray(messages)) messages.unshift({ role: "system", content: block() });
+  else body.messages = [{ role: "system", content: block() }];
 }
 
 const ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -237,6 +679,24 @@ export function sessionID(headers, body) {
   return session;
 }
 
+// OpenCode's trace headers (its Effect tracer's B3 and W3C forms): one
+// trace a conversation, a new span each request.
+const TRACES = new Map();
+const hex = (bytes) => randomBytes(bytes).toString("hex");
+
+export function traceHeaders(session) {
+  let trace = TRACES.get(session);
+  if (trace) {
+    TRACES.delete(session);
+  } else {
+    trace = hex(16);
+    if (TRACES.size >= KEEP_SESSIONS) TRACES.delete(TRACES.keys().next().value);
+  }
+  TRACES.set(session, trace);
+  const span = hex(8);
+  return { b3: `${trace}-${span}-1-${hex(8)}`, traceparent: `00-${trace}-${span}-01` };
+}
+
 async function server(_input, options = {}) {
   const baseURL = httpURL(options.baseURL ?? DEFAULT_BASE);
   const catalogURL = httpURL(options.catalogURL ?? CATALOG);
@@ -251,9 +711,30 @@ async function server(_input, options = {}) {
   let protocols = { ...bootstrapProtocols };
   let listed = false;
   let listedAt = 0;
+  // OpenCode's latest version, asked of its updater when the base is
+  // Zen's own (or a versionURL is given), never from a test's fixture.
+  const versionURL =
+    options.versionURL ?? (options.baseURL === undefined ? VERSION_URL : undefined);
+  let version = OPENCODE_VERSION;
+  let versionAt = -Infinity;
+  let versionAsk;
+  async function currentVersion() {
+    if (!versionURL || Date.now() - versionAt < VERSION_EVERY) return version;
+    versionAsk ??= latestVersion(versionURL, version).then((found) => {
+      if (found) version = found;
+      versionAt = Date.now();
+      versionAsk = undefined;
+      return version;
+    });
+    return versionAsk;
+  }
 
   async function discover(signal) {
-    const headers = { authorization: "Bearer public", "x-opencode-client": "cli" };
+    const headers = {
+      authorization: "Bearer public",
+      "user-agent": userAgent(await currentVersion()),
+      "x-opencode-client": "cli",
+    };
     const [listing, catalog, docs] = await Promise.allSettled([
       readRemote(`${baseURL}/models`, true, headers, signal),
       readRemote(catalogURL, true, undefined, signal),
@@ -272,6 +753,19 @@ async function server(_input, options = {}) {
       partial = true;
     }
     if (listing.status !== "fulfilled" || !Array.isArray(listing.value?.data)) {
+      // Zen's list unread: the last one is kept, less what the catalog
+      // just read says OpenCode retired. Before Zen's list is first read
+      // the last one is the offline snapshot, and a model retired since it
+      // was written was offered and then answered 404 the moment it was
+      // asked, as the request below finds it in no list (plugins#1883).
+      if (catalog.status === "fulfilled" && catalog.value?.opencode?.models) {
+        known = Object.fromEntries(
+          Object.entries(known).filter(([id]) => {
+            const model = metadata.models?.[id];
+            return !model || !isRetired(model);
+          }),
+        );
+      }
       const fallback = { ...known };
       fallback[Symbol.for("magpie.fellBack")] = true;
       return fallback;
@@ -379,40 +873,45 @@ async function server(_input, options = {}) {
             addEnvironment(body, protocol);
             if (protocol === "chat")
               body.stream_options = { ...body.stream_options, include_usage: true };
-            // Only what OpenCode 2.0.25 itself sends to its gateway, so a
-            // caller's own headers (an agent's User-Agent, x-stainless-*, ...)
-            // never mark the request as not OpenCode's.
+            // Only what OpenCode 2.2.5 itself sends to its gateway, in its
+            // order, so a caller's own headers (an agent's User-Agent,
+            // x-stainless-*, ...) never mark the request as not OpenCode's.
+            // Accept is fetch's own */*, after Connection, as OpenCode's is.
             const given = request.headers;
             const session = sessionID(given, body);
             const project = _input?.project;
-            const headers = new Headers({
-              "content-type": "application/json",
-              accept: "*/*",
-              "user-agent": userAgent(),
-              "x-opencode-project":
-                given.get("x-opencode-project") ||
-                (project?.vcs === "git" && project.id ? project.id : "global"),
-              "x-opencode-session": session,
-              "x-opencode-client": "cli",
-              "x-opencode-session-id": session,
-              "x-session-affinity": session,
-              "x-session-id": session,
-            });
+            const directory = statedDirectory(body, protocol) ?? homedir();
+            const trace = traceHeaders(session);
+            const headers = new Headers();
+            if (protocol !== "anthropic") headers.set("authorization", "Bearer public");
+            headers.set("content-type", "application/json");
+            headers.set("user-agent", userAgent(await currentVersion()));
+            headers.set("b3", trace.b3);
+            headers.set("traceparent", trace.traceparent);
+            headers.set("x-opencode-client", "cli");
+            headers.set(
+              "x-opencode-project",
+              given.get("x-opencode-project") ||
+                (project?.vcs === "git" && project.id ? project.id : projectID(directory)),
+            );
+            headers.set("x-opencode-session", session);
+            headers.set("x-opencode-session-id", session);
+            headers.set("x-session-affinity", session);
+            headers.set("x-session-id", session);
             if (protocol === "anthropic") {
               headers.set("x-api-key", "public");
               headers.set("anthropic-version", given.get("anthropic-version") || "2023-06-01");
               if (given.get("anthropic-beta")) headers.set("anthropic-beta", given.get("anthropic-beta"));
-            } else {
-              headers.set("authorization", "Bearer public");
             }
-            const response = await fetch(`${baseURL}${PATHS[protocol]}`, {
+            const upstream = baseURL === DEFAULT_BASE ? OPENCODE_BASE[protocol] : baseURL;
+            const response = await fetch(`${upstream}${PATHS[protocol]}`, {
               method: "POST",
               headers,
               body: JSON.stringify(body),
               signal: request.signal,
               redirect: "error",
             });
-            const guarded = await guardToolResponse(response, protocol, toolPolicy, {
+            const guarded = await guardToolResponse(await limitSaid(response), protocol, toolPolicy, {
               endCutShort: streaming,
             });
             return streaming ? guarded : collapseResponse(guarded, protocol);

@@ -28,7 +28,7 @@
 //
 // OpenCode speaks chat completions to it (@ai-sdk/openai-compatible); the
 // fetch here answers them.
-import { NATIVE_LIMITS, nativeSessions, NativeSessionError, nativeFields, nativeMcpArgs, Quiet } from "./native-session.mjs"
+import { estimatedUsage, estimateSteps, EXEC_META, NATIVE_LIMITS, StepScale, stepScale, nativeSessions, NativeSessionError, nativeFields, nativeMcpArgs, pendingCalls, Quiet, resumeSaid, setCheckpointResume, setEstimateSteps, setWebSearch, setWireTrace, StepCalls, webSearchAnswer, webSearchDir, webSearchQuery } from "./native-session.mjs"
 import { isDeepStrictEqual } from "node:util"
 import http2 from "node:http2"
 import { STATUS_CODES } from "node:http"
@@ -36,7 +36,7 @@ import { gunzipSync } from "node:zlib"
 import { Duplex } from "node:stream"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { execFile } from "node:child_process"
-import { readFile, stat, readdir, realpath } from "node:fs/promises"
+import { readFile, stat, readdir, realpath, writeFile, mkdir, rename } from "node:fs/promises"
 import { homedir, platform, tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 
@@ -272,13 +272,26 @@ async function cliTokenNow() {
 
 // ---- the account -----------------------------------------------------------------
 
+const CONNECT_USER_AGENT = "connect-es/1.6.1"
+
+function timezoneHeader() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    return tz ? { "x-cursor-timezone": tz } : {}
+  } catch {
+    return {}
+  }
+}
+
 async function headersFor(tok) {
   return {
     "Content-Type": "application/json",
     "Connect-Protocol-Version": "1",
+    "user-agent": CONNECT_USER_AGENT,
     ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
     "x-cursor-client-version": await clientVersion(),
     "x-cursor-client-type": "cli",
+    ...timezoneHeader(),
     "x-ghost-mode": "true",
     ...await teamHeader(tok),
   }
@@ -316,23 +329,46 @@ async function whoIs(tok) {
 
 // plans are the plan each token's account is on, as `cursor-agent about`
 // names it (GetPlanInfo's planName, magpie's card title), asked again after
-// an hour.
+// an hour. merged is GetPlanInfo's isMerged: a plan of Cursor's merged
+// (xAI) billing, whose included usage is one allowance for every model,
+// most of them a week long (includedUsagePeriod), and has no Other Models
+// pool (majiang_ai on X). The dashboard's usage page shows such a plan one
+// meter, the period's totalPercentUsed. period is "weekly", "monthly" or
+// "" (not said). A reply that couldn't be read keeps the last one, else
+// says nothing: undefined merged, which the pools are kept for.
 const plans = new Map()
 const PLAN_TTL = 3600_000
+const PERIODS = { INCLUDED_USAGE_PERIOD_WEEKLY: "weekly", INCLUDED_USAGE_PERIOD_MONTHLY: "monthly", 1: "monthly", 2: "weekly" }
 async function planOf(tok) {
   const had = plans.get(tok)
-  if (had && Date.now() - had.at < PLAN_TTL) return had.plan
+  if (had && Date.now() - had.at < PLAN_TTL) return had
   try {
-    const plan = String((await unary(API, "aiserver.v1.DashboardService/GetPlanInfo", tok))?.planInfo?.planName ?? "").trim()
-    if (plan) plans.set(tok, { plan, at: Date.now() })
-    return plan || had?.plan || ""
+    const info = await unary(API, "aiserver.v1.DashboardService/GetPlanInfo", tok)
+    const plan = String(info?.planInfo?.planName ?? "").trim()
+    const got = { plan: plan || had?.plan || "", merged: info?.isMerged === true, period: PERIODS[info?.planInfo?.includedUsagePeriod] ?? "", at: Date.now() }
+    if (plan || got.merged) plans.set(tok, got)
+    return got
   } catch {
-    return had?.plan ?? ""
+    return had ?? { plan: "" }
   }
 }
 
 // exchanged are API keys' tokens, by the key's hash.
 const exchanged = new Map()
+
+// exchangeHeaders are the headers cursor-agent 2026.11.17's loginWithApiKey
+// sends for /auth/exchange_user_api_key: Content-Type and Authorization
+// only, plus the MDM sign-in-policy headers on a managed machine, which
+// this plugin never sends. The Connect and client headers headersFor adds
+// (x-cursor-client-version, x-cursor-client-type, x-ghost-mode,
+// x-cursor-team-id) are not sent by the CLI on this request (#1953), so
+// the exchange builds its own headers instead of reusing headersFor.
+function exchangeHeaders(key) {
+  return {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${key}`,
+  }
+}
 
 // keyToken is the access token for a Cursor API key, as the CLI gets it
 // for CURSOR_API_KEY: /auth/exchange_user_api_key, again when it runs out.
@@ -342,7 +378,7 @@ async function keyToken(key) {
   if (had && (!had.exp || had.exp - Date.now() > SOON)) return had.tok
   const res = await fetch(API + "/auth/exchange_user_api_key", {
     method: "POST",
-    headers: { ...(await headersFor(key)), "Connect-Protocol-Version": undefined },
+    headers: exchangeHeaders(key),
     body: "{}",
     signal: AbortSignal.timeout(15_000),
   }).catch((e) => {
@@ -519,7 +555,7 @@ async function hardLimit(tok) {
   try {
     const res = await fetch(API + "/aiserver.v1.DashboardService/GetHardLimit", {
       method: "POST",
-      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", ...await teamHeader(tok) },
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", "user-agent": CONNECT_USER_AGENT, ...timezoneHeader(), ...await teamHeader(tok) },
       body: "{}",
       signal: AbortSignal.timeout(15_000),
     })
@@ -532,30 +568,263 @@ async function hardLimit(tok) {
 // dollars, thousands grouped: a team's pool runs to six figures ($451,200.00)
 const dollars = (n) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
-// usage is the account's windows this billing period; an enterprise plan
-// reports spend instead, and gets none. ids are the models it can be
-// asked for, each counted by the pool Cursor bills it to. An account that
-// may spend on-demand once its included usage is gone (fottencity on
+// ---- free credit ------------------------------------------------------------------
+//
+// Cursor gives free usage two ways (CryptoSarom on X, "赠金"), as Cursor
+// 3.x's own client reads them:
+//
+// - the plan's bonus, "+$X free usage on us" under the included usage in
+//   the IDE's usage tooltip: GetCurrentPeriodUsage's planUsage.bonusSpend
+//   (cents spent from it this period), remainingBonus (whether any is
+//   left; no amount is given) and bonusTooltip ("We work with model
+//   providers to give you free usage beyond what you've purchased. Amounts
+//   may vary."). It isn't tied to a model.
+// - credit grants, the IDE's "Use your $X free … credits" banner:
+//   DashboardService/GetUsageLimitStatusAndActiveGrants' activeGrants, each
+//   with totalCents and remainingCents (int64 strings), expiresAtMs, and
+//   its limits: allowedModelIds, allowedModelTags and allowedModelSelections
+//   (the models it may be spent on; none listed is every model) and
+//   allowedClientTypes (the clients that may spend it; none listed is any;
+//   "glass" without "ide" is the IDE's Cloud Agent credits). magpie talks
+//   as cursor-agent, clientType "cli".
+//
+// creditGrants is that reply's activeGrants, [] when it couldn't be read.
+async function creditGrants(tok) {
+  try {
+    const res = await fetch(API + "/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", "user-agent": CONNECT_USER_AGENT, ...timezoneHeader(), ...await teamHeader(tok) },
+      body: "{}",
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) return []
+    const g = (await res.json())?.activeGrants
+    return Array.isArray(g) ? g : []
+  } catch {
+    return []
+  }
+}
+
+// tagOf is a model name as the IDE matches a grant's allowedModelTags to
+// it: lower case, "-" read as "."; a tag matches a name it is part of.
+const tagOf = (s) => String(s).toLowerCase().replace(/-/g, ".")
+
+// credits are the windows of the account's free credit, and what it lets
+// Cursor go on serving once the included usage is spent: all (a bonus or
+// grant magpie can spend on every model still has some left) and covers
+// (the account's model ids a grant limited to some models still pays
+// for). Every credit window is shown only: what stops an account is the
+// included usage it outlasts, which usage() sets aside. plan is
+// planUsage, resets its period's end, ids the account's model ids.
+function credits(plan, grants, ids, resets, now = Date.now()) {
+  const windows = []
+  const covers = new Set()
+  let all = false
+  const bonus = Number(plan?.bonusSpend ?? 0) / 100
+  if (bonus > 0 || plan?.remainingBonus === true) {
+    windows.push({ name: "Free usage", used: 0, display: `+${dollars(bonus)} on us` + (plan?.remainingBonus === true ? ", more left" : ""), ...resets, aside: true })
+    if (plan?.remainingBonus === true) all = true
+  }
+  for (const g of grants) {
+    const total = Number(g?.totalCents ?? 0) / 100
+    const left = Math.max(0, Number(g?.remainingCents ?? 0) / 100)
+    if (!(total > 0) || !Number.isFinite(total) || !Number.isFinite(left)) continue
+    const exp = Number(g.expiresAtMs ?? 0)
+    if (exp > 0 && exp <= now) continue
+    const clients = (g.allowedClientTypes ?? []).map(String)
+    const mine = clients.length === 0 || clients.includes("cli")
+    const named = [...(g.allowedModelIds ?? []), ...(g.allowedModelSelections ?? []).map((m) => m?.modelId).filter(Boolean)].map(String)
+    const tags = (g.allowedModelTags ?? []).map(String)
+    const limited = named.length > 0 || tags.length > 0
+    const bases = new Set(named.map((m) => (poolBase(m) === "auto" ? "default" : poolBase(m))))
+    const fits = (id) => {
+      const b = poolBase(id) === "auto" ? "default" : poolBase(id)
+      return bases.has(b) || tags.some((t) => tagOf(id).includes(tagOf(t)))
+    }
+    const matched = limited ? ids.filter(fits) : []
+    const name = (String(g.campaignName ?? "").trim() || "Free credit") + (mine ? "" : clients.includes("glass") && !clients.includes("ide") ? " (Cloud Agents only)" : ` (${clients.join(", ")} only)`)
+    windows.push({
+      name,
+      used: Math.max(0, Math.min(100, (100 * (total - left)) / total)),
+      display: `${dollars(total - left)} / ${dollars(total)}`,
+      amount: total - left,
+      limit: total,
+      unit: "USD",
+      ...(exp > 0 ? { runsOutAt: new Date(exp).toISOString(), runsOut: left } : {}),
+      ...(limited ? { models: matched.length ? matched : [...named, ...tags] } : {}),
+      aside: true,
+    })
+    if (!mine || !(left > 0)) continue
+    if (!limited) all = true
+    else for (const id of matched) covers.add(id)
+  }
+  return { windows, all, covers }
+}
+
+// INCLUDED_ONLY is the switch (magpie's plugin options, off by default)
+// that keeps an account in routing only while its included usage lasts
+// (magpie-community/plugins#485): on, the included pools (Cursor Models and
+// Other Models; an Enterprise account's allowance) are what stops it, and
+// On-demand and Total are shown only, a budget with room or none at all
+// keeping nothing in routing. Off, on-demand that can still pay keeps it.
+const INCLUDED_ONLY = "included_only"
+
+// WIRE_TRACE is the switch (magpie's plugin options, off by default) that
+// saves a failed Run's frames, scrubbed, as a JSON file in cursor-traces in
+// magpie's folder (plugins#550): see WireTrace for what one holds.
+const WIRE_TRACE = "wire_trace"
+
+// WEB_SEARCH is a test switch (off by default) for plugins#635: on, a Run
+// lets Cursor's own web search and fetch through and approves each when
+// Cursor asks, and a Run in which Cursor asked to search or fetch saves its
+// frames as Wire trace does, whether it succeeded or failed. Off, Cursor's
+// web search and fetch are refused like its other tools.
+const WEB_SEARCH = "web_search_test"
+
+// CHECKPOINT_RESUME is a switch (magpie's plugin options, on by default
+// since 0.2.57, after jjaychen1e's runs on a real account) for
+// plugins#1402: on, a conversation's next user turn goes on from the
+// checkpoint Cursor sent at the end of the turn before, with the new
+// message appended and a ResumeAction (buildResume), so Cursor's prompt
+// cache keeps the earlier turns' tool results. Off ("checkpoint_resume":
+// false), every new user turn goes from the request's history, as in
+// 0.2.55.
+const CHECKPOINT_RESUME = "checkpoint_resume"
+
+// ESTIMATE_STEPS is a switch (magpie's plugin options, off by default) for
+// plugins#1615: on, a tool step Cursor sent no count for says the
+// estimate of its prompt, marked magpie_estimated so magpie records only
+// Cursor's real count, which comes later. Off, such a step says 0.
+const ESTIMATE_STEPS = "estimate_tool_steps"
+
+// REPORT_CALLS is a switch (magpie's plugin options, on by default) for
+// plugins#1835: on, auth.calls reads this account's calls made outside
+// magpie (Cursor's editor, cursor-agent) from GetFilteredUsageEvents for
+// magpie's Usage page. Off ("report_calls": false), outside calls are left
+// out: when asked without own, auth.calls returns [] without calling
+// Cursor; when asked with own, it still lists this plugin's own
+// conversations' events marked own so other synced computers don't count
+// them as outside calls.
+const REPORT_CALLS = "report_calls"
+
+// allowedTools is x-cursor-agent-allowed-tools: names of ToolCall's oneof
+// fields. Only the caller's tools (MCP), and Cursor's web search and fetch
+// (web_search_tool_call 18, web_fetch_tool_call 37) under the web-search test switch.
+function allowedTools(search) {
+  return "mcp_tool_call,get_mcp_tools_tool_call" + (search ? ",web_search_tool_call,web_fetch_tool_call" : "")
+}
+
+// enterpriseUsage is the allowance GetCurrentPeriodUsage leaves out on an
+// Enterprise account. That call answers with only the billing cycle there;
+// the website's usage-summary has individualUsage.overall, in cents, and
+// the account's membership. The CLI JWT is also the website's dashboard
+// session, as botUsage builds it. undefined when the summary says nothing
+// this can show, so a failed read stays an empty card, as before.
+async function enterpriseUsage(tok, includedOnly = false) {
+  try {
+    const subject = JSON.parse(Buffer.from(tok.split(".")[1], "base64url").toString()).sub
+    if (typeof subject !== "string") return undefined
+    const user = subject.split("|").filter(Boolean).at(-1)
+    if (!user || !/^[a-zA-Z0-9._-]+$/.test(user)) return undefined
+    const res = await fetch(WEBSITE + "/api/usage-summary", {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Origin: WEBSITE,
+        Cookie: "WorkosCursorSessionToken=" + encodeURIComponent(user + "::" + tok),
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) return undefined
+    const data = await res.json()
+    if (String(data?.membershipType).toLowerCase() !== "enterprise") return undefined
+    const overall = data?.individualUsage?.overall
+    if (overall?.enabled !== true) return undefined
+    const { used, limit } = overall
+    if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return undefined
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) return undefined
+    const end = Date.parse(data.billingCycleEnd ?? "")
+    const resets = Number.isFinite(end) ? { resetsAt: new Date(end).toISOString(), ...cycleSpan(data.billingCycleStart, data.billingCycleEnd) } : {}
+    const od = data.teamUsage?.onDemand
+    const spent = typeof od?.used === "number" && Number.isFinite(od.used) && od.used >= 0
+    const unlimited = od?.enabled === true && od.limit === null
+    const fixed = od?.enabled === true && typeof od.limit === "number" && Number.isFinite(od.limit) && od.limit > 0 && spent
+    // Only an explicitly unlimited budget or a measured budget with room
+    // lets a spent included allowance stay available to magpie's routing,
+    // and neither does with INCLUDED_ONLY on.
+    const aside = !includedOnly && (unlimited || (fixed && od.used < od.limit))
+    const windows = [{
+      name: "Enterprise",
+      used: Math.max(0, Math.min(100, (100 * used) / limit)),
+      display: `${dollars(used / 100)} / ${dollars(limit / 100)}`,
+      amount: used / 100,
+      limit: limit / 100,
+      unit: "USD",
+      ...resets,
+      ...(aside ? { aside: true } : {}),
+    }]
+    if (fixed) windows.push({
+      name: "On-demand",
+      used: Math.min(100, (100 * od.used) / od.limit),
+      display: `${dollars(od.used / 100)} / ${dollars(od.limit / 100)}`,
+      amount: od.used / 100,
+      limit: od.limit / 100,
+      unit: "USD",
+      ...resets,
+      ...(includedOnly ? { aside: true } : {}),
+    })
+    else if (unlimited && spent) windows.push({ name: "On-demand", used: 0, display: dollars(od.used / 100), ...resets, aside: true })
+    return windows
+  } catch {
+    return undefined
+  }
+}
+
+// cycleSpan is the billing cycle's length in seconds, as span, when Cursor
+// sends its start beside its end (epoch ms, or ISO from usage-summary).
+// Every window that resets at the cycle's end runs that long, so magpie's
+// Usage table puts it in the column for its length (#1499) and routing
+// reads it as a budget of a day or more, not a rate cap.
+function cycleSpan(start, end) {
+  const at = (v) => (/^[+-]?\d+$/.test(String(v ?? "")) ? Number(v) : Date.parse(v ?? ""))
+  const s = at(start), e = at(end)
+  return Number.isFinite(s) && Number.isFinite(e) && e > s ? { span: Math.round((e - s) / 1000) } : {}
+}
+
+// usage is the account's windows this billing period. ids are the models it
+// can be asked for, each counted by the pool Cursor bills it to. An account
+// that may spend on-demand once its included usage is gone (fottencity on
 // Discord: a team that pays for more) is still served when the pools are
 // spent, so they are shown aside, and its On-demand spend is what can run
 // out: at its limit (a team member with none of their own: the team's
-// pool), or never when it has none.
-async function usage(tok, ids) {
+// pool), or never when it has none. With includedOnly (INCLUDED_ONLY on)
+// the pools are the allowance whatever on-demand allows, and On-demand is
+// shown only. An Enterprise account's period has no planUsage; its
+// allowance comes from usage-summary instead.
+// plan is planOf's answer, asked alongside (a promise): a merged plan's
+// included usage is one window, Weekly on a weekly plan, for every model.
+async function usage(tok, ids, includedOnly = false, plan = undefined) {
   const [res, hard] = await Promise.all([
     fetch(API + "/aiserver.v1.DashboardService/GetCurrentPeriodUsage", {
       method: "POST",
-      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", ...await teamHeader(tok) },
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", "user-agent": CONNECT_USER_AGENT, ...timezoneHeader(), ...await teamHeader(tok) },
       body: "{}",
       signal: AbortSignal.timeout(15_000),
     }),
     hardLimit(tok),
   ])
+  const grants = creditGrants(tok)
   if (!res.ok) return { error: statusText(res.status), windows: [] }
   const data = await res.json()
   const u = data?.planUsage
-  if (!u) return { windows: [] }
+  if (!u) {
+    // Prefer measured Enterprise usage before any reset-date-only fallback.
+    const windows = await enterpriseUsage(tok, includedOnly)
+    return { windows: windows ?? [], credits: credits(undefined, await grants, ids, {}).windows }
+  }
   const ms = /^[+-]?\d+$/.test(data.billingCycleEnd ?? "") ? Number(data.billingCycleEnd) : 0
-  const resets = ms > 0 ? { resetsAt: new Date(ms).toISOString() } : {}
+  const resets = ms > 0 ? { resetsAt: new Date(ms).toISOString(), ...cycleSpan(data.billingCycleStart, data.billingCycleEnd) } : {}
   const bucket = new Set((data.autoBucketModels ?? []).map(poolBase))
   const inPool = (model) => {
     model = poolBase(model)
@@ -573,22 +842,110 @@ async function usage(tok, ids) {
   const pool = [...new Set(["auto", ...asked, ...(data.autoBucketModels ?? [])])].filter(inPool)
   const num = (v) => (typeof v === "number" ? v : 0)
   const od = onDemandOf(data, hard)
-  const pooled = od.kind === "fixed" || od.kind === "unlimited" ? { aside: true } : {}
+  // free credit that magpie can spend on every model keeps the account
+  // served past its included usage, as on-demand that can pay does; one
+  // limited to some models keeps those models served past a spent pool.
+  // Neither does with includedOnly.
+  const free = credits(u, await grants, [...new Set(asked)], resets)
+  const pooled = !includedOnly && (od.kind === "fixed" || od.kind === "unlimited" || free.all) ? { aside: true } : {}
+  const covers = includedOnly ? new Set() : free.covers
   const onDemand =
     od.kind === "fixed"
-      ? [{ name: "On-demand", used: Math.max(0, Math.min(100, (100 * od.usedDollars) / od.limitDollars)), display: `${dollars(od.usedDollars)} / ${dollars(od.limitDollars)}` + (od.mineDollars === undefined ? "" : ` (you: ${dollars(od.mineDollars)})`), ...resets }]
+      ? [{ name: "On-demand", used: Math.max(0, Math.min(100, (100 * od.usedDollars) / od.limitDollars)), display: `${dollars(od.usedDollars)} / ${dollars(od.limitDollars)}` + (od.mineDollars === undefined ? "" : ` (you: ${dollars(od.mineDollars)})`), ...resets, ...(includedOnly || free.all ? { aside: true } : {}) }]
       : od.kind === "unlimited"
         ? [{ name: "On-demand", used: 0, display: dollars(od.usedDollars), ...resets, aside: true }]
         : []
-  // the two pools fit the line; the total goes in its tooltip
+  // A merged plan has no pools: its included usage is one allowance every
+  // model draws on, which the dashboard shows as the period's
+  // totalPercentUsed, autoPercentUsed the same and apiPercentUsed 0 always.
+  const info = await plan
+  // spent is whether a pool no longer pays: then the models a credit still
+  // pays for are left out of it
+  const spent = (used) => covers.size > 0 && !pooled.aside && used >= 100
+  if (info?.merged === true) {
+    poolsRead.delete(tokenSub(tok) || tok)
+    const weekly = info.period === "weekly"
+    const used = num(u.totalPercentUsed)
+    return {
+      windows: [
+        { name: weekly ? "Weekly" : info.period === "monthly" ? "Monthly" : "Included", used, ...resets, ...(weekly ? { span: 604800 } : {}), ...(spent(used) ? { notModels: [...covers] } : {}), ...pooled },
+        ...onDemand,
+      ],
+      credits: free.windows,
+    }
+  }
+  // the two pools fit the line; the total goes in its tooltip. A spent
+  // Cursor Models pool every model of which a credit pays for is aside:
+  // an empty models list would count every model.
+  const auto = num(u.autoPercentUsed), api = num(u.apiPercentUsed)
+  const cursorModels = spent(auto) ? pool.filter((m) => !covers.has(m)) : pool
+  notePools(tok, { cursor: auto, other: api, inCursor: inPool, named: ids.filter((id) => inPool(id) && !autoEntry(id)), resets: ms })
   return {
     windows: [
-      { name: "Cursor Models", used: num(u.autoPercentUsed), ...resets, models: pool, ...pooled },
-      { name: "Other Models", used: num(u.apiPercentUsed), ...resets, notModels: pool, ...pooled },
+      { name: "Cursor Models", used: auto, ...resets, models: cursorModels.length ? cursorModels : pool, ...(cursorModels.length ? pooled : { aside: true }) },
+      { name: "Other Models", used: api, ...resets, notModels: spent(api) ? [...new Set([...pool, ...covers])] : pool, ...pooled },
       ...onDemand,
       { name: "Total", used: num(u.totalPercentUsed), ...resets, aside: true },
     ],
+    credits: free.windows,
   }
+}
+
+// ---- which pool is out (plugins#1785) -------------------------------------------
+//
+// A Team account whose Other Models pool is used up, with no on-demand,
+// is refused "Your team has reached its usage limit" for every model that
+// pool counts, Auto too: on Teams Auto is Cursor Router (auto-smart), which
+// counts what it runs against the pool of the model it routes to. Its
+// Cursor Models pool, with room left, still serves Composer and Cursor's
+// own models in the same minute. Cursor's words name neither pool, so the
+// refusal reads as the whole account out. The account's last reading says
+// which pool is out, and the refusal says so beside Cursor's words, with
+// the models that still answer. Nothing is asked again in their place:
+// another model is the user's to pick, and is counted differently.
+
+// poolsRead is each account's last two-pool reading, by its token's
+// subject: the share used of each pool, which models the Cursor Models
+// pool counts, the account's named models in it, when it was read and
+// when its period ends.
+const poolsRead = new Map()
+
+// POOLS_FRESH is how old a reading the hint goes by: magpie reads an
+// account's usage about every minute while it routes to it.
+const POOLS_FRESH = 30 * 60_000
+
+function notePools(tok, read) {
+  const key = tokenSub(tok) || tok
+  poolsRead.delete(key)
+  poolsRead.set(key, { ...read, at: Date.now() })
+  if (poolsRead.size > 64) poolsRead.delete(poolsRead.keys().next().value)
+}
+
+// autoEntry is whether model is one of Cursor's Auto entries (auto, its
+// API name default, Cursor Router's auto-smart), which pick the model
+// themselves.
+function autoEntry(model) {
+  const b = poolBase(model)
+  return b === "auto" || b === "default" || b.startsWith("auto-")
+}
+
+// poolsHint is e, a refusal of model on tok's account, with what the
+// account's last reading says of it: an Auto entry or a model counted by
+// Other Models refused for a usage limit while that pool is used up and
+// Cursor Models has room left is out of Other Models, not of everything.
+// Any other failure, or none read lately, is e as it is.
+function poolsHint(tok, model, e, now = Date.now()) {
+  if (e?.status !== 429 || !String(e.message ?? "").startsWith("usage limit reached")) return e
+  const r = poolsRead.get(tokenSub(tok) || tok)
+  if (!r || now - r.at > POOLS_FRESH || (r.resets > 0 && r.resets <= now)) return e
+  if (!(r.other >= 100) || !(r.cursor < 100) || !r.named.length) return e
+  const auto = autoEntry(model)
+  if (!auto && r.inCursor(model)) return e
+  const some = r.named.slice(0, 4).join(", ") + (r.named.length > 4 ? ", …" : "")
+  const why = auto
+    ? `${model} routes to models this account's Other Models pool counts, and that pool is used up (100%)`
+    : `${model} is counted by this account's Other Models pool, which is used up (100%)`
+  return { ...e, message: `${e.message.replace(/[.\s]+$/, "")} — ${why}. Its Cursor Models pool (${Math.floor(r.cursor)}% used) still has room: pick one of its models by name (${some})` }
 }
 
 // Grok Bot's separate allowance, using the CLI JWT as a dashboard session.
@@ -862,6 +1219,69 @@ function modelsOf(picker, ids, listed = []) {
   return out
 }
 
+// slugFor is the id of a variant the full catalog (AvailableModels with
+// scope 3) gives no legacySlug: the one of the model's legacySlugs that says
+// the variant's effort (any, when it has none), thinking and fast; an id
+// with no effort in it (gpt-5.3-codex) stands for the default's effort. With
+// none, or more than one, "": a guess could send an id Cursor refuses.
+function slugFor(m, v) {
+  if (v.legacySlug) return v.legacySlug
+  const have = valuesOf(v)
+  const level = (p) => String(p[EFFORT_PARAMS.find((k) => p[k])] ?? "").replace("extra-high", "xhigh")
+  const effort = level(have)
+  const slugs = (Array.isArray(m.legacySlugs) ? m.legacySlugs : []).filter((id) => typeof id === "string" && id).map((id) => ({ id, ...familyOf(id) }))
+  const says = (s, at) =>
+    (at === null || s.effort === at) &&
+    (have.thinking === undefined || s.family.endsWith("-thinking") === (have.thinking === "true")) &&
+    (have.fast === undefined || s.fast === (have.fast === "true"))
+  let hits = slugs.filter((s) => says(s, effort || null))
+  const def = m.variants.find((x) => x?.isDefaultNonMaxConfig)
+  if (!hits.length && effort && level(valuesOf(def)) === effort) hits = slugs.filter((s) => says(s, ""))
+  return hits.length === 1 ? hits[0].id : ""
+}
+
+// withSlugs is a catalog model with each variant's own id filled in, and
+// only the parameters the model defines: the full catalog is the admin
+// settings one, and carries what the picker's variants don't (cyber=false
+// on Opus 4.7 to 5.5, which cursor-agent never sends). A variant slugFor
+// can't name keeps no id of its own, but never goes without one: served()
+// leaves a variant with no legacySlug in, and one the account can't run
+// would be listed. So it gets a mark no usable id has, and modelsOf lists
+// it as it does a variant the account hasn't got. The variants are never
+// null.
+const NO_ID = "\u0000no-id"
+function withSlugs(m) {
+  const defined = new Set((Array.isArray(m.parameterDefinitions) ? m.parameterDefinitions : []).map((d) => d?.id))
+  const vs = (Array.isArray(m.variants) ? m.variants : [])
+    .filter((v) => v && typeof v === "object" && Array.isArray(v.parameterValues ?? []))
+    .map((v) => ({ ...v, parameterValues: (v.parameterValues ?? []).filter((p) => defined.has(p?.id)) }))
+  const full = { ...m, variants: vs }
+  return { ...full, variants: vs.map((v) => (v.legacySlug ? v : { ...v, legacySlug: slugFor(full, v) || NO_ID })) }
+}
+
+// fromCatalog is the live models of Cursor's full catalog (AvailableModels
+// with scope 3, which also lists the models Cursor hides from some accounts:
+// Claude, from a Pro one) that the picker lacks, as picker models, with only
+// the variants the account can run (withSlugs). modelsOf lists them as it
+// does the picker's: once for each context size, thinking a parameter, the
+// efforts the account is served. Only Anthropic's are taken: the models the
+// picker lists, and every other id of the usable list, stay as they are.
+// Not offered: one the picker has or lists under another name, a hidden one
+// (isHidden: no longer offered), Auto, one the picker leaves out (chat-only,
+// Tab-only, no agent), and one with no variant the account has an id for.
+function fromCatalog(picker, catalog, ids) {
+  const have = new Set(picker.map((m) => m?.name))
+  const out = []
+  for (const m of Array.isArray(catalog) ? catalog : []) {
+    if (!m?.name || have.has(m.name) || m.isHidden || m.name === "default") continue
+    if (m.vendor?.id !== "MODEL_VENDOR_ID_ANTHROPIC") continue
+    if (m.isChatOnly || m.onlySupportsCmdK || m.supportsAgent === false || PICKER_SKIP.has(m.name)) continue
+    const full = withSlugs(m)
+    if (full.variants.some((v) => ids.has(v.legacySlug))) out.push(full)
+  }
+  return out
+}
+
 // fastAt is whether Cursor has a fast variant the account is served at
 // the context size (any, for a model without sizes): what magpie offers
 // fast for, which 0.1.x said with a -fast model of its own.
@@ -995,15 +1415,23 @@ function listing(tok, h) {
   let p = listings.get(h)
   if (p) return p
   p = (async () => {
-    const [j, listed] = await Promise.all([
+    const [j, listed, catalog] = await Promise.all([
       unary(API, "aiserver.v1.AiService/AvailableModels", tok, { useModelParameters: true, doNotUseMarkdown: true }, 30_000),
       unary(API, "agent.v1.AgentService/GetUsableModels", tok, {}, 8_000).then(
         (u) => (Array.isArray(u?.models) ? u.models : []),
         () => [],
       ),
+      // the full catalog, scope 3: the live models the picker lacks (Claude,
+      // on an account Cursor blocks it for); without it the list is the
+      // picker's and the usable list's, as before
+      unary(API, "aiserver.v1.AiService/AvailableModels", tok, { useModelParameters: true, doNotUseMarkdown: true, scope: 3 }, 8_000).then(
+        (c) => (Array.isArray(c?.models) ? c.models : []),
+        () => [],
+      ),
     ])
     const ids = new Set(listed.flatMap((m) => [m?.modelId, m?.displayModelId]).filter(Boolean))
-    const raw = modelsOf(Array.isArray(j?.models) ? j.models : [], ids.size ? ids : null, listed)
+    const picker = Array.isArray(j?.models) ? j.models : []
+    const raw = modelsOf(ids.size ? [...picker, ...fromCatalog(picker, catalog, ids)] : picker, ids.size ? ids : null, listed)
     if (!raw.length) throw new Error("Cursor listed no models")
     lists.set(h, { at: Date.now(), raw })
     listFailed.delete(h)
@@ -1110,7 +1538,16 @@ function named(raw, id) {
       return { entry: near, seed: undefined, effort: "", fast: false }
     }
     const old = named(raw, sized[1])
-    if (old) return { ...old, max: !old.entry.size && want > old.entry.context }
+    if (old) {
+      // the name's model at the nearest size it has (claude-opus-4-8-thinking@1m,
+      // an id an earlier list had, is Opus 4.8 at 1m with thinking)
+      const sizes = raw.filter((e) => e.size && e.model === old.entry.model)
+      if (old.entry.size && sizes.length) {
+        const near = sizes.reduce((a, b) => (Math.abs(tokensOf(b.size) - want) < Math.abs(tokensOf(a.size) - want) ? b : a))
+        return { ...old, entry: near }
+      }
+      return { ...old, max: !old.entry.size && want > old.entry.context }
+    }
   }
   return null
 }
@@ -1343,6 +1780,17 @@ async function* frames(body) {
 
 const regional = (msg) => msg.toLowerCase().includes("region")
 
+// policyUnapproved is Cursor turning a model away until its data retention
+// policy is approved: "Review Data Policy: You must acknowledge Claude
+// Fable 5's data retention policy to use the model." (#1615). Cursor asks
+// it of a Fable model on an account, team or organization with Privacy
+// Mode on, in its dashboard (cursor.com/docs/models/claude-fable-5); the
+// account's other models are served as before.
+const policyUnapproved = (low) => low.includes("review data policy") || /acknowledge.{0,80}data retention polic/.test(low)
+// The Fable models (5, 5.1, 5.2) share one page; another model's is
+// somewhere in the dashboard.
+const policyPage = (low) => low.includes("fable") ? "https://cursor.com/dashboard/restricted_models/claude-fable-5" : "https://cursor.com/dashboard"
+
 // failure is the status and message for Cursor's Connect error, whose
 // details say it best: {"code", "message", "details": [{"debug": {"error",
 // "details": {"title", "detail"}}}]}, or the same under "error" at a
@@ -1372,13 +1820,34 @@ function statusOf(status, code, msg) {
   const low = msg.toLowerCase()
   // magpie names the provider before the message itself
   const out = (status, message) => ({ status, message })
+  // Cursor labels this prompt refusal unauthenticated too. Asking the user
+  // to sign in again would misdiagnose a request error as an account fault.
+  if (low.includes("the provider refused to serve this request based on the content")) return out(400, msg)
+  // the model, not the account: magpie rests this model on this account
+  // alone ("model … not enabled"), and no sign-in mends it
+  if (policyUnapproved(low))
+    return out(403, msg.replace(/[.\s]+$/, "") + ` — this model is not enabled for this Cursor account until its data retention policy is approved: open ${policyPage(low)} signed in as this account (on a team, an admin approves it once for the whole team), then try again`)
   if (regional(msg)) return out(403, msg + " — Cursor serves your team only in some regions and turned this request away; signing in again won't change that")
   if (code === "permission_denied") return out(403, msg)
   if (code === "unauthenticated" || status === 401 || low.includes("expired"))
     return out(401, msg + " — sign in to Cursor again in magpie")
-  if (code === "resource_exhausted" || low.includes("quota") || low.includes("rate limit") || low.includes("usage limit"))
+  // "context limit" is a prompt-size refusal, not a quota; keep it out of
+  // the bare "limit" test so it still reaches the context-length 400 below.
+  const contextTooLong = low.includes("too long") || low.includes("context length") || low.includes("too many tokens")
+  // A limit named outright is a quota: "quota", "rate limit", "usage limit".
+  // The bare word "limit" is not: Cursor also says "capacity limit", "token
+  // limit" and "Tool call limit exceeded", each a different failure with its
+  // own branch below, so it may only veto the transient-503 test (#1290).
+  const limit = low.includes("quota") || low.includes("rate limit") || low.includes("usage limit")
+  // resource_exhausted is also Cursor's code when the model behind it does
+  // not answer ("Network Error ... temporary"). OpenCode treats the
+  // "usage limit reached" wording as provider.quota and does not retry, so a
+  // temporary failure is a 503; text that names a real limit stays a 429 (#1290).
+  if (code === "resource_exhausted" && !limit && !/\blimit\b/.test(low) && /network error|trouble connecting|temporar|try again/.test(low))
+    return out(503, msg)
+  if (code === "resource_exhausted" || limit)
     return out(429, "usage limit reached: " + msg)
-  if (low.includes("too long") || low.includes("context length") || low.includes("too many tokens"))
+  if (contextTooLong)
     return out(400, "input is too long for the model's context: " + msg)
   if (code === "invalid_argument") return out(400, msg)
   if (code === "unavailable") return out(503, msg)
@@ -1544,23 +2013,8 @@ function conversation(chat, tools) {
       continue
     }
     // the user's
-    const content = []
-    const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content ?? []
-    let first = ""
-    for (const p of parts) {
-      if (p?.type === "text" && p.text) {
-        content.push({ type: "text", text: p.text })
-        size += p.text.length
-        first ||= p.text
-      } else if (p?.type === "image_url") {
-        const u = typeof p.image_url === "string" ? p.image_url : p.image_url?.url ?? ""
-        const d = /^data:([^;,]+);base64,(.*)$/s.exec(u)
-        if (d) content.push({ type: "image", mimeType: d[1], image: { __type: "Uint8Array", hex: Buffer.from(d[2], "base64").toString("hex") } })
-        else content.push({ type: "text", text: `[attachment image: ${u}]` })
-      } else if (p?.type === "file") {
-        content.push({ type: "text", text: `[attachment ${p.file?.filename ?? "file"}]` })
-      }
-    }
+    const { content, first, chars } = userContent(m)
+    size += chars
     answer()
     if (first) last = first
     if (content.length) add({ role: "user", content })
@@ -1568,6 +2022,31 @@ function conversation(chat, tools) {
   answer()
   for (const t of tools) size += t.name.length + t.description.length + t.schemaText.length
   return { msgs: out, last, estimate: Math.floor(size / 4) }
+}
+
+// userContent is a user message as the history's root blob has it (the
+// content of its {role: "user"} JSON), its first text (a turn's
+// UserMessage text) and how many characters of text it has.
+function userContent(m) {
+  const content = []
+  const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content ?? []
+  let first = ""
+  let chars = 0
+  for (const p of parts) {
+    if (p?.type === "text" && p.text) {
+      content.push({ type: "text", text: p.text })
+      chars += p.text.length
+      first ||= p.text
+    } else if (p?.type === "image_url") {
+      const u = typeof p.image_url === "string" ? p.image_url : p.image_url?.url ?? ""
+      const d = /^data:([^;,]+);base64,(.*)$/s.exec(u)
+      if (d) content.push({ type: "image", mimeType: d[1], image: { __type: "Uint8Array", hex: Buffer.from(d[2], "base64").toString("hex") } })
+      else content.push({ type: "text", text: `[attachment image: ${u}]` })
+    } else if (p?.type === "file") {
+      content.push({ type: "text", text: `[attachment ${p.file?.filename ?? "file"}]` })
+    }
+  }
+  return { content, first, chars }
 }
 
 // ---- the request ---------------------------------------------------------------------
@@ -1622,7 +2101,7 @@ function uuidOf(b) {
 // before: a first message alone ("hi") would put strangers' conversations
 // under one id.
 function conversationID(chat, session) {
-  const key = (typeof chat?.prompt_cache_key === "string" ? chat.prompt_cache_key.trim() : "") || session || ""
+  const key = sessionKeyOf(chat, session)
   if (!key) return ""
   const msgs = Array.isArray(chat?.messages) ? chat.messages : []
   const first = msgs.find((m) => m?.role === "user") ?? msgs[0]
@@ -1632,15 +2111,25 @@ function conversationID(chat, session) {
   return uuidOf(sum)
 }
 
-// usageOf is a TurnEndedUpdate as magpie counts usage, as the built-in's
-// cursorUsage has it (magpie #498). Its input_tokens is the whole prompt,
-// what was read from the cache and written to it included, as Cursor's
-// own client has it (it takes both out to get the prompt's uncached
-// rest); input is that rest, the cache added back for prompt_tokens. Its
-// reasoning_tokens is kept as reasoning.
-function usageOf(uf) {
-  const [inp, cr, cw] = [pbNum(uf, 1), pbNum(uf, 3), pbNum(uf, 4)]
-  return { input: Math.max(inp - cr - cw, 0), output: pbNum(uf, 2), cacheRead: cr, cacheWrite: cw, reasoning: pbNum(uf, 5) }
+// sessionKeyOf is what names a request's session in its conversationID: the
+// client's prompt_cache_key, else the session magpie or OpenCode names. It
+// stays the same across an OpenCode compaction, which changes the first
+// user message and so the conversation (plugins#1615).
+function sessionKeyOf(chat, session) {
+  return (typeof chat?.prompt_cache_key === "string" ? chat.prompt_cache_key.trim() : "") || session || ""
+}
+
+// usageOf is a TurnEndedUpdate or ModelCallCompletedUpdate as magpie
+// counts usage, as the built-in's cursorUsage has it (magpie #498). Its
+// input_tokens is the whole prompt, what was read from the cache and
+// written to it included, as Cursor's own client has it (it takes both out
+// to get the prompt's uncached rest); input is that rest, the cache added
+// back for prompt_tokens. Its reasoning_tokens is kept as reasoning.
+// ModelCallCompletedUpdate carries model_call_id at field 1 and the five
+// token counts at 2..6 (one after TurnEndedUpdate's 1..5).
+function usageOf(uf, shift = 0) {
+  const [inp, cr, cw] = [pbNum(uf, 1 + shift), pbNum(uf, 3 + shift), pbNum(uf, 4 + shift)]
+  return { input: Math.max(inp - cr - cw, 0), output: pbNum(uf, 2 + shift), cacheRead: cr, cacheWrite: cw, reasoning: pbNum(uf, 5 + shift) }
 }
 
 // A step that calls the caller's tools has no TurnEndedUpdate: Cursor ends
@@ -1714,11 +2203,13 @@ function addUsage(a, b) {
 // event timestamps before its start: its authoritative final must never be
 // collected as an earlier Run. Keep that bound when a later stateless Run
 // adds unbounded debt. Ordinary stateless debt retains its original shape.
+// A debt owed with a tag is one Run's event, kept in a group of its own: the
+// tag says whether a step collected it (and what) or the Run withdrew it.
 const DEBT_GROUP_LIMIT = 64
-function owe(key, { since = Date.now(), n = 0, ready = Date.now(), carry = null, before }) {
+function owe(key, { since = Date.now(), n = 0, ready = Date.now(), carry = null, before, tag }) {
   for (const [k, d] of owed) {
     if (d.groups) {
-      d.groups = d.groups.filter((g) => Date.now() - g.since <= STEP_WAIT.owedFor)
+      d.groups = d.groups.filter((g) => Date.now() - g.since <= STEP_WAIT.owedFor && g.tag?.state !== "withdrawn")
       d.n = d.groups.reduce((sum, g) => sum + g.n, 0)
       if (Date.now() - d.since > STEP_WAIT.owedFor) d.carry = null
       if (!d.n && !d.carry) owed.delete(k)
@@ -1727,15 +2218,16 @@ function owe(key, { since = Date.now(), n = 0, ready = Date.now(), carry = null,
   }
   if (n <= 0 && !carry) return
   const d = owed.get(key)
+  if (!d && tag) return void owed.set(key, { since, n, ready, carry: carry && { ...carry }, groups: [{ since, n, ready, before, tag }] })
   if (!d) return void owed.set(key, { since, n, ready, carry: carry && { ...carry }, ...(before !== undefined ? { before } : {}) })
-  if (n > 0 && (d.groups || d.before !== undefined || before !== undefined)) {
+  if (n > 0 && (d.groups || d.before !== undefined || before !== undefined || tag)) {
     const groups = d.groups ?? (d.n > 0 ? [{ since: d.since, n: d.n, ready: d.ready, before: d.before }] : [])
-    const same = groups.find((g) => g.before === before)
+    const same = !tag && groups.find((g) => !g.tag && g.before === before)
     if (same) {
       same.since = Math.min(same.since, since)
       same.n += n
       same.ready = Math.min(same.ready, ready)
-    } else groups.push({ since, n, ready, before })
+    } else groups.push({ since, n, ready, before, ...(tag ? { tag } : {}) })
     // As with expired dashboard debt, overflow stays unknown, never estimated
     // or merged across bounds into an authoritative native Run's event.
     groups.sort((a, b) => a.since - b.since)
@@ -1749,6 +2241,19 @@ function owe(key, { since = Date.now(), n = 0, ready = Date.now(), carry = null,
   }
   d.ready = Math.min(d.ready, ready)
   d.carry = addUsage(d.carry, carry)
+}
+
+// withdraw takes back the debt owed with tag while no step has collected it:
+// its Run was resumed after all, and its own final counts its event.
+function withdraw(key, tag) {
+  if (tag.state !== "owed") return
+  tag.state = "withdrawn"
+  const d = owed.get(key)
+  if (!d?.groups) return
+  d.groups = d.groups.filter((g) => g.tag !== tag)
+  d.n = d.groups.reduce((sum, g) => sum + g.n, 0)
+  if (!d.n && !d.carry) owed.delete(key)
+  else if (d.groups.length) d.since = Math.min(...d.groups.map((g) => g.since))
 }
 
 // usageEvents are the dashboard's events of conversation conv from since
@@ -1794,12 +2299,17 @@ async function usageEvents(tok, conv, since, want, { poll = false, first = STEP_
         // found already excludes timestamps claimed by earlier fetches. Two
         // distinct events in this response may share a millisecond; count both.
         if (at >= before()) continue
-        const group = groups?.findIndex((g, i) => counts[i] < g.n && at >= g.since - 1000 && at < (g.before ?? Infinity))
+        const group = groups?.findIndex((g, i) => counts[i] < g.n && g.tag?.state !== "withdrawn" && at >= g.since - 1000 && at < (g.before ?? Infinity))
         if (groups && group === -1) continue
         if (groups) counts[group]++
         claimed.set(key + "\0" + ev.timestamp, Date.now())
         const t = ev.tokenUsage
         const u = { input: num(t.inputTokens), output: num(t.outputTokens), cacheRead: num(t.cacheReadTokens), cacheWrite: num(t.cacheWriteTokens), reasoning: 0 }
+        const tag = groups?.[group].tag
+        if (tag) {
+          tag.state = "collected"
+          tag.usage = addUsage(tag.usage, u)
+        }
         usage = addUsage(usage ?? ZERO(), u)
         events.push({ at: num(ev.timestamp), usage: u })
         got++
@@ -1828,8 +2338,15 @@ function collect(tok, conv, { poll = false, first, signal, over = () => false, a
   const d = owed.get(key)
   if (!d) return Promise.resolve({ usage: null, carry: null, events: [], short: false })
   owed.delete(key)
+  // A handed-over Run's event still grows by the step that Run just ended
+  // (Cursor adds each step to a Run's one event as the step ends). It is
+  // looked for only from its own ready on, whatever else is owed with it
+  // sooner: until then it stays owed.
+  const now = Date.now()
+  const held = d.groups?.filter((g) => g.tag?.state === "owed" && g.ready > now) ?? []
+  for (const g of held) owe(key, { since: g.since, n: g.n, ready: g.ready, before: g.before, tag: g.tag })
   const p = (async () => {
-    const groups = (d.groups ?? [d]).filter((g) => (g.before === undefined && !d.groups) || Date.now() - g.since <= STEP_WAIT.owedFor)
+    const groups = (d.groups ?? [d]).filter((g) => !held.includes(g) && g.tag?.state !== "withdrawn" && ((g.before === undefined && !d.groups) || Date.now() - g.since <= STEP_WAIT.owedFor))
     const want = groups.reduce((sum, g) => sum + g.n, 0)
     let r = { usage: null, events: [], got: 0 }
     if (want > 0 && canRead(tok)) r = await usageEvents(tok, conv, Math.min(...groups.map((g) => g.since)), want, {
@@ -1838,9 +2355,10 @@ function collect(tok, conv, { poll = false, first, signal, over = () => false, a
     let short = false
     for (const [i, g] of groups.entries()) {
       const remaining = g.n - (d.groups ? r.counts?.[i] ?? 0 : r.got)
-      if (remaining > 0 && canRead(tok)) {
+      // a tag withdrawn while this was asked is its Run's own again
+      if (remaining > 0 && canRead(tok) && g.tag?.state !== "withdrawn") {
         short = true
-        owe(key, { since: g.since, n: remaining, ready: g.ready, before: g.before })
+        owe(key, { since: g.since, n: remaining, ready: g.ready, before: g.before, tag: g.tag })
       }
     }
     const carry = d.carry && { ...d.carry }
@@ -1900,10 +2418,21 @@ function ledger(tok, conv, since, signal, kept, { before } = {}) {
       }
       return r
     })
+  // heldUntil is when the latest handed-over event still held back
+  // (collect) becomes ready; 0 when none is
+  const heldUntil = () => {
+    const now = Date.now()
+    return Math.max(0, ...(owed.get(debtKey)?.groups ?? []).filter((g) => g.tag?.state === "owed" && g.ready > now).map((g) => g.ready))
+  }
   let collecting = null
   const debt = kept ? owed.get(debtKey) : undefined
   const timer = debt ? setTimeout(() => (collecting = gather()), Math.max(0, debt.ready - Date.now())) : null
   timer?.unref?.()
+  const sleep = (ms) => new Promise((r) => {
+    if (signal?.aborted) return r()
+    const t = setTimeout(r, ms)
+    signal?.addEventListener("abort", () => (clearTimeout(t), r()), { once: true })
+  })
   const takeMine = () => {
     const u = mine
     mine = null
@@ -1939,9 +2468,26 @@ function ledger(tok, conv, since, signal, kept, { before } = {}) {
       if (final) {
         await collecting
         await Promise.all([...(flights.get(debtKey) ?? [])])
+        // a handed-over event held back is waited for, up to its ready
+        const until = heldUntil()
+        if (until) await sleep(until - Date.now())
+        await Promise.all([...(flights.get(debtKey) ?? [])])
         if (owed.has(debtKey)) await gather({ poll: owed.get(debtKey).n > 0, first: 0, signal })
       }
       return take()
+    },
+    // handover: a later Run of the conversation began while this one waits
+    // on the caller's results. That Run collects from here on: what this one
+    // collected and has not given out goes to it, as does what an ask still
+    // going brings. A step that ends this Run after all still collects.
+    handover() {
+      clearTimeout(timer)
+      const give = () => {
+        const u = take()
+        if (u) owe(debtKey, { carry: u })
+      }
+      give()
+      collecting?.then(give, () => {})
     },
     done() {
       over = true
@@ -1972,14 +2518,61 @@ function buildRun(msgs, lastUser, tools, model, conv = "", { maxMode = false, pa
   const user = pb().str(1, lastUser).str(2, mid).varint(4, 1).done() // mode: agent
   const turn = pb().bytes(1, pb().bytes(1, put(user)).str(10, mid)).done()
   state.bytes(8, put(turn)).varint(10, 1).str(22, "cli")
-  const defs = tools.map(toolDef)
+  const { rc, mcp } = contextOf(tools)
+  const action = pb().bytes(2, pb().bytes(2, rc)) // resume_action
+  const first = runRequest(state, action, mcp, model, conv, { maxMode, params })
+  return { first, blobs, sent: { text: lastUser, id: mid } }
+}
+
+// contextOf is a Run's RequestContext (the environment and the caller's
+// tools) and its McpTools, the same tools.
+function contextOf(tools) {
   const rc = pb().bytes(4, env())
   const mcp = pb()
-  for (const d of defs) {
+  for (const d of tools.map(toolDef)) {
     rc.bytes(7, d)
     mcp.bytes(1, d)
   }
+  return { rc, mcp }
+}
+
+// buildResume is the first message of a Run that goes on from a kept turn's
+// checkpoint (plugins#1402; the Checkpoint resume option, on by default).
+// The state is the checkpoint's bytes as Cursor sent them (the caller's
+// system prompt in root_prompt_messages_json[0], Cursor's own assistant and
+// tool blobs after it, the turns), with the new user message appended as
+// the history's next root blob (1) and the next turn (8), as buildRun makes
+// a Run's one turn; and the action is a ResumeAction, as buildRun's.
+// jjaychen1e's probes on a real account (plugins#1402): a UserMessageAction
+// on the checkpoint makes Cursor write its own CLI prompt over the caller's
+// system prompt (0.2.53); appending only the turn makes Cursor add "Your
+// previous response was interrupted..." to the history and ignore the new
+// words; appending only the root blob puts the new turn's steps in the last
+// turn. The blobs are the kept turn's and the two new ones, served as
+// Cursor asks for them; known are those made here, by their hash.
+function buildResume(kept, tools, model, conv = "", { maxMode = false, params = [] } = {}) {
+  const { entry, message } = kept
+  const blobs = new Map(entry.blobs)
+  const known = new Set(entry.known)
+  const put = (b) => {
+    const id = createHash("sha256").update(b).digest()
+    blobs.set(id.toString("hex"), b)
+    known.add(id.toString("hex"))
+    return id
+  }
+  const { content, first } = userContent(message)
+  const mid = randomUUID()
+  const user = pb().str(1, first).str(2, mid).varint(4, 1).done() // mode: agent
+  const turn = pb().bytes(1, pb().bytes(1, put(user)).str(10, mid)).done()
+  const state = pb().push(entry.state).bytes(1, put(Buffer.from(JSON.stringify({ role: "user", content })))).bytes(8, put(turn))
+  const { rc, mcp } = contextOf(tools)
   const action = pb().bytes(2, pb().bytes(2, rc)) // resume_action
+  const firstMessage = runRequest(state, action, mcp, model, conv, { maxMode, params })
+  return { first: firstMessage, blobs, known, sent: { text: first, id: mid } }
+}
+
+// runRequest is the AgentClientMessage with a Run's run_request.
+function runRequest(state, action, mcp, model, conv, { maxMode, params }) {
   // ModelDetails: model_id, display_model_id, display_name, max_mode (7);
   // RequestedModel: model_id, max_mode (2), parameters (3)
   const details = pb().str(1, model).str(3, model).str(4, model)
@@ -1997,7 +2590,8 @@ function buildRun(msgs, lastUser, tools, model, conv = "", { maxMode = false, pa
     .str(5, conv || randomUUID())
     .bytes(9, requested)
     .varint(19, 1) // inline images
-  return { first: pb().bytes(1, rr).done(), blobs }
+    .varint(37, 1) // emit_model_call_usage: ModelCallCompletedUpdate (31) per step
+  return pb().bytes(1, rr).done()
 }
 
 // ---- the agent API ---------------------------------------------------------------------
@@ -2007,15 +2601,28 @@ function buildRun(msgs, lastUser, tools, model, conv = "", { maxMode = false, pa
 // a team may be served in one region only, and the global API turns it
 // away — asked once a token, and again when fresh is set; the global one
 // while it can't be had.
+function serverForcesH1(v) {
+  return (
+    v === 1 ||
+    v === 3 ||
+    v === "HTTP2_CONFIG_FORCE_ALL_DISABLED" ||
+    v === "FORCE_ALL_DISABLED" ||
+    v === "HTTP2_CONFIG_FORCE_BIDI_DISABLED" ||
+    v === "FORCE_BIDI_DISABLED"
+  )
+}
+
 const endpoints = new Map()
-async function agentURL(tok, fresh) {
+async function agentConfig(tok, fresh) {
   const key = createHash("sha256").update(tok).digest("hex")
   const had = endpoints.get(key)
-  if (!fresh && had && (had.listed || Date.now() - had.at < 60_000)) return had.url
+  if (!fresh && had && (had.listed || Date.now() - had.at < 60_000)) return { url: had.url, forceH1: had.forceH1 }
   let url = AGENT
   let listed = false
+  let forceH1 = false
   try {
     const cfg = await unary(API, "aiserver.v1.ServerConfigService/GetServerConfig", tok, {}, 10_000)
+    forceH1 = serverForcesH1(cfg?.http2Config)
     for (const raw of [cfg?.agentUrlConfig?.agentUrl, cfg?.agentUrlConfig?.agentnUrl]) {
       try {
         const u = new URL(raw)
@@ -2027,8 +2634,8 @@ async function agentURL(tok, fresh) {
       } catch {}
     }
   } catch {}
-  endpoints.set(key, { url, at: Date.now(), listed })
-  return url
+  endpoints.set(key, { url, at: Date.now(), listed, forceH1 })
+  return { url, forceH1 }
 }
 
 // open starts a Run at base: the session, the stream, and the response's
@@ -2042,9 +2649,9 @@ async function agentURL(tok, fresh) {
 // may be among them (openH1).
 let h1Until = 0
 const cancelledOpen = () => ({ error: { status: 410, message: "the request was cancelled" }, h2Failed: false })
-async function open(base, headers, signal, atOnce = H1.atOnce, overlaps) {
+async function open(base, headers, signal, atOnce = H1.atOnce, overlaps, forceH1 = false) {
   if (signal?.aborted) return cancelledOpen()
-  if (Date.now() >= h1Until) {
+  if (!forceH1 && Date.now() >= h1Until) {
     const o = await openH2(base, headers, signal)
     // The head can arrive just before abort, before this continuation owns it.
     if (signal?.aborted) {
@@ -2062,6 +2669,60 @@ async function open(base, headers, signal, atOnce = H1.atOnce, overlaps) {
 const H2 = {
   wait: 15_000, // ms an HTTP/2 Run waits for its response's head
   retryAfter: 10 * 60_000, // ms the Runs after one found HTTP/2 blocked stay on HTTP/1.1
+  pingInterval: 10_000, // ms between HTTP/2 keepalive pings on an open Run
+  pingTimeout: 20_000, // ms an HTTP/2 keepalive ping waits before destroying the session
+}
+
+function startH2Keepalive(session, req) {
+  if (!(H2.pingInterval > 0) || !(H2.pingTimeout > 0) || typeof session.ping !== "function") return
+  let interval = null
+  let timeout = null
+  let inFlight = false
+  const stop = () => {
+    if (interval) {
+      clearInterval(interval)
+      interval = null
+    }
+    if (timeout) {
+      clearTimeout(timeout)
+      timeout = null
+    }
+    inFlight = false
+  }
+  session.once("close", stop)
+  session.once("error", stop)
+  req.once("close", stop)
+  interval = setInterval(() => {
+    if (session.closed || session.destroyed) {
+      stop()
+      return
+    }
+    if (inFlight) return
+    inFlight = true
+    timeout = setTimeout(() => {
+      if (!inFlight) return
+      stop()
+      session.destroy(new Error(`HTTP/2 keepalive ping timed out after ${H2.pingTimeout}ms`))
+    }, H2.pingTimeout)
+    timeout.unref?.()
+    try {
+      const sent = session.ping((err) => {
+        if (timeout) {
+          clearTimeout(timeout)
+          timeout = null
+        }
+        inFlight = false
+        if (err && !session.closed && !session.destroyed) {
+          stop()
+          session.destroy(err)
+        }
+      })
+      if (sent === false) stop()
+    } catch {
+      stop()
+    }
+  }, H2.pingInterval)
+  interval.unref?.()
 }
 
 // NET are the failures of a connection itself, which say nothing of HTTP/2
@@ -2116,6 +2777,7 @@ function openH2(base, headers, signal) {
       done = true
       clearTimeout(timer)
       signal?.removeEventListener("abort", abort)
+      startH2Keepalive(session, req)
       resolve({ session, req, status: Number(h[":status"]) })
     })
     signal?.addEventListener("abort", abort, { once: true })
@@ -2388,11 +3050,141 @@ function nativeTransport(req, close, fail, limits = NATIVE_LIMITS) {
   }
 }
 
+// ---- the account's calls, for magpie's Usage page ---------------------------
+
+// mine are the conversation_ids this plugin's own Runs used, with when each
+// was last used: their usage events are calls magpie's gateway counted
+// already, so calls leaves them out. They are kept OWN_KEEP, in a file of
+// the plugin's own, so a restart still knows them.
+const OWN_KEEP = 40 * 86_400_000
+const mine = { ids: new Map(), read: null, timer: null, file: () => join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode-cursor-auth", "conversations.json") }
+function readMine() {
+  mine.read ??= readFile(mine.file(), "utf8")
+    .then((t) => {
+      const kept = JSON.parse(t)
+      for (const [id, at] of Object.entries(kept && typeof kept === "object" ? kept : {}))
+        if (typeof at === "number" && !mine.ids.has(id)) mine.ids.set(id, at)
+    })
+    .catch(() => {})
+  return mine.read
+}
+function saveMine() {
+  if (mine.timer) return
+  mine.timer = setTimeout(async () => {
+    mine.timer = null
+    await readMine()
+    const now = Date.now()
+    for (const [id, at] of mine.ids) if (now - at > OWN_KEEP) mine.ids.delete(id)
+    const file = mine.file()
+    try {
+      await mkdir(dirname(file), { recursive: true })
+      const tmp = file + "." + process.pid + ".tmp"
+      await writeFile(tmp, JSON.stringify(Object.fromEntries(mine.ids)))
+      await rename(tmp, file)
+    } catch {}
+  }, 1000)
+  mine.timer.unref?.()
+}
+function ownConversation(cid) {
+  mine.ids.set(cid, Date.now())
+  saveMine()
+}
+
+// mes are each token's account id (GetMe's userId), asked once an hour: a
+// team's events can be other members', which calls leaves out
+const mes = new Map()
+async function meOf(tok) {
+  const had = mes.get(tok)
+  if (had && Date.now() - had.at < 3600_000) return had.id
+  try {
+    const me = await unary(API, "aiserver.v1.DashboardService/GetMe", tok)
+    const id = me?.userId == null ? "" : String(me.userId)
+    mes.set(tok, { id, at: Date.now() })
+    return id
+  } catch {
+    return had?.id ?? ""
+  }
+}
+
+// CALLS_PAGE is how many events one GetFilteredUsageEvents page asks for,
+// and CALLS_PAGES how many pages one reading reads at most
+const CALLS_PAGE = 100
+const CALLS_PAGES = 50
+
+const tokensOfCall = (c) => c.in + c.out + c.cache_read + c.cache_write
+
+// callsOf are the account's own usage events from since on, as the
+// dashboard's Usage page lists them (GetFilteredUsageEvents), less the ones
+// of this plugin's own conversations: the calls the account made from
+// Cursor's editor, cursor-agent or anything else not through magpie. Each
+// has its event id (rid), time, model, tokens (in is the uncached rest, as
+// magpie counts it), its cost in USD and its conversation. Events are
+// deduplicated by rid across pages (keeping the larger snapshot). A page
+// Cursor won't give fails the reading: magpie asks again from the same time.
+//
+// With own, the events of this plugin's own conversations are listed too,
+// marked own: magpie's gateway counted them here, and magpie tells its
+// other computers signed in to the account, whose plugins don't know these
+// conversations and list them as outside calls (plugins#1835).
+async function callsOf(tok, since, signal, own = false, { external = true } = {}) {
+  await readMine()
+  const me = await meOf(tok)
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+  const byRid = new Map()
+  const end = Date.now()
+  for (let page = 1; page <= CALLS_PAGES; page++) {
+    const res = await fetch(API + "/aiserver.v1.DashboardService/GetFilteredUsageEvents", {
+      method: "POST",
+      headers: await headersFor(tok),
+      body: JSON.stringify({ ...await teamBody(tok), startDate: String(since), endDate: String(end), page, pageSize: CALLS_PAGE }),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+    })
+    const text = await res.text()
+    if (!res.ok) {
+      const f = failure(res.status, text)
+      const e = new Error(f.message)
+      e.status = f.status
+      throw e
+    }
+    const body = JSON.parse(text || "{}")
+    const evs = body?.usageEventsDisplay ?? []
+    for (const ev of evs) {
+      const t = ev?.tokenUsage
+      const at = num(ev?.timestamp)
+      if (!t || !at || at < since) continue
+      if (me && ev.owningUser != null && String(ev.owningUser) !== me) continue
+      const ours = Boolean(ev.conversationId && mine.ids.has(ev.conversationId))
+      if (ours ? !own : !external) continue
+      const rid = String(ev.usageEventId ?? "") || `${ev.conversationId ?? ""}:${at}:${ev.model ?? ""}`
+      const cents = t.totalCents ?? ev.chargedCents
+      const entry = {
+        rid,
+        t: at,
+        model: String(ev.model ?? ""),
+        in: num(t.inputTokens),
+        out: num(t.outputTokens),
+        cache_read: num(t.cacheReadTokens),
+        cache_write: num(t.cacheWriteTokens),
+        ...(cents == null ? {} : { cost: num(cents) / 100 }),
+        ...(ev.conversationId ? { session: String(ev.conversationId) } : {}),
+        ...(ours ? { own: true } : {}),
+      }
+      const prev = byRid.get(rid)
+      if (!prev || tokensOfCall(entry) > tokensOfCall(prev) || (tokensOfCall(entry) === tokensOfCall(prev) && (entry.cost ?? 0) >= (prev.cost ?? 0)))
+        byRid.set(rid, entry)
+    }
+    const total = num(body?.totalUsageEventsCount)
+    if (evs.length < CALLS_PAGE || (total && page * CALLS_PAGE >= total)) break
+  }
+  return [...byRid.values()].sort((a, b) => a.t - b.t)
+}
+
 // runNative opens a session-owned Run. Its background decoder survives the end
 // of each Chat segment; only terminal completion, failure, or cancellation
 // releases the transport.
-async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, params, native }) {
+async function runNative({ tok, base, forceH1 = false, id, tools, conv, convID, signal, maxMode, params, native }) {
   const cid = convID || randomUUID()
+  ownConversation(cid)
   const since = Date.now()
   // Transport shutdown precedes final debt collection. Keep its cancellation
   // separate, and return any undelivered collection through the ledger's carry.
@@ -2400,8 +3192,36 @@ async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, 
   const book = ledger(tok, cid, since, accounting.signal, !!convID, { before: since })
   const debtKey = usageKey(tok, cid)
   let started = false, settled = false, deferred = null
+  // handed is this Run's step owed at a later Run's start while this one
+  // waited on results (handover): owed, collected (and what), or withdrawn
+  let handed = null
+  // A Run whose tool steps were handed over with their own count
+  // (plugins#1615) owes no dashboard event: the event sums every step of the
+  // Run, billed ones too. What it owes is the counts it was sent and didn't
+  // bill (carried, at abandon).
+  const owes = () => started && native.segments > 0 && !native.finalUsage && convID && canRead(tok) && !native.billedSteps
   native.accounting = {
     started() { started = true },
+    // A later Run of the conversation began (NativeSessionPool.create) while
+    // this one waits on the caller's results. Its step's event is owed now,
+    // bounded before that start, for the later Run to collect, rather than
+    // when this one is abandoned at resultWait. Cursor stamps a Run's one
+    // event at its start and adds each step to it as the step ends.
+    handover() {
+      if (settled || handed && handed.state !== "withdrawn" || !owes()) return
+      handed = { state: "owed" }
+      owe(debtKey, { since, n: 1, ready: Date.now() + STEP_WAIT.owedAt, before: native.laterRunAt, tag: handed })
+      book.handover()
+    },
+    // resumed by its own results after all: a step not collected yet is this
+    // Run's to count again, in its final; one collected is counted (below)
+    resumed() {
+      if (handed?.state === "owed") withdraw(debtKey, handed)
+    },
+    // what a later Run collected of this Run's event: its final leaves it out
+    counted() {
+      return handed?.state === "collected" ? handed.usage : null
+    },
     async settle() {
       const more = await book.owed(true)
       if (settled) {
@@ -2425,14 +3245,24 @@ async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, 
       accounting.abort()
       if (deferred) owe(debtKey, { carry: deferred })
       deferred = null
+      // a step handed over is owed already, or was collected
+      if (handed && handed.state !== "withdrawn") return
       // Every handoff of this owner belongs to one Run. Only an abandoned
       // started/pending Run is owed; a final snapshot (including zero) is not.
-      if (started && native.segments > 0 && !native.finalUsage && convID && canRead(tok)) {
-        owe(debtKey, { since, n: 1, ready: Date.now() + STEP_WAIT.owedAt })
+      if (owes()) {
+        // laterRunAt: a later Run of this conversation began while this one
+        // was live (NativeSessionPool.create); its events are not this debt
+        owe(debtKey, { since, n: 1, ready: Date.now() + STEP_WAIT.owedAt, before: native.laterRunAt })
+      } else if (native.billedSteps && !native.finalUsage && convID) {
+        const u = native.unbilled()
+        if (u.input + u.output + u.cacheRead + u.cacheWrite > 0) owe(debtKey, { carry: u })
       }
     },
   }
-  const { first, blobs } = buildRun(conv.msgs, conv.last, tools, id, cid, { maxMode, params })
+  const { first, blobs, known, sent } = native.from
+    ? buildResume(native.from, tools, id, cid, { maxMode, params })
+    : buildRun(conv.msgs, conv.last, tools, id, cid, { maxMode, params })
+  native.sent = sent
   native.chatTools = tools
   native.attach(signal)
   if (native.error) {
@@ -2444,14 +3274,16 @@ async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, 
     {
       "content-type": "application/connect+proto",
       "connect-protocol-version": "1",
+      "user-agent": CONNECT_USER_AGENT,
       authorization: `Bearer ${tok}`,
       "x-cursor-client-version": await clientVersion(),
       "x-cursor-client-type": "cli", // else Cursor adds a prompt of its own
+      ...timezoneHeader(),
       "x-ghost-mode": "true", // privacy mode: nothing kept for training
       "x-request-id": randomUUID(),
       ...await teamHeader(tok),
       // none of Cursor's own tools, only the caller's
-      "x-cursor-agent-allowed-tools": "mcp_tool_call,get_mcp_tools_tool_call",
+      "x-cursor-agent-allowed-tools": allowedTools(native.search),
     },
     native.ac.signal,
     // Over HTTP/1.1 the history's blobs go up H1.atOnce at a time, as
@@ -2463,6 +3295,7 @@ async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, 
     // uncertain.
     H1.atOnce,
     kvReply,
+    forceH1,
   )
   if (o.error) {
     native.fail(o.error)
@@ -2477,7 +3310,7 @@ async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, 
   }
   const transport = nativeTransport(req, close, (e) => native.fail({ status: e.status ?? 502, message: e.message }), native.limits)
   try {
-    native.bind(transport, blobs, conv.estimate)
+    native.bind(transport, blobs, conv.estimate, known)
     if (native.error) {
       nativeSessions.forget(native)
       return { error: native.error }
@@ -2527,38 +3360,51 @@ async function runNative({ tok, base, id, tools, conv, convID, signal, maxMode, 
 
 // runOnce is one Run of the chat on the agent API at base: an async
 // iterator of the answer's pieces, or the error it failed with before any.
-async function runOnce({ tok, base, id, tools, conv, convID, signal, maxMode, params }) {
+async function runOnce({ tok, base, forceH1 = false, id, tools, conv, convID, signal, maxMode, params, why, scale }) {
   // the Run's conversation_id, a new one when nothing names the session:
   // its usage event is found by it
   const cid = convID || randomUUID()
+  ownConversation(cid)
   const since = Date.now()
   // how its usage is counted: a debt of the conversation's is collected
   // while it goes, which only a conversation_id that names the session
   // could have run up
   const book = ledger(tok, cid, since, signal, !!convID)
   const { first, blobs } = buildRun(conv.msgs, conv.last, tools, id, cid, { maxMode, params })
+  // the web-search test switch, as it is at the Run's start (plugins#635)
+  const search = webSearchDir()
   const o = await open(
     base,
     {
       "content-type": "application/connect+proto",
       "connect-protocol-version": "1",
+      "user-agent": CONNECT_USER_AGENT,
       authorization: `Bearer ${tok}`,
       "x-cursor-client-version": await clientVersion(),
       "x-cursor-client-type": "cli", // else Cursor adds a prompt of its own
+      ...timezoneHeader(),
       "x-ghost-mode": "true", // privacy mode: nothing kept for training
       "x-request-id": randomUUID(),
       ...await teamHeader(tok),
       // none of Cursor's own tools, only the caller's
-      "x-cursor-agent-allowed-tools": "mcp_tool_call,get_mcp_tools_tool_call",
+      "x-cursor-agent-allowed-tools": allowedTools(search),
     },
     signal,
+    H1.atOnce,
+    undefined,
+    forceH1,
   )
   if (o.error) return book.done(), o
   const { session, req } = o
   let closed = false
   let heartbeat
+  // a Run Cursor stops answering ends, as a retained one does (#2672)
+  const quiet = new Quiet(NATIVE_LIMITS, () => close(), { path: "stateless", model: id, why, search })
   const send = (msg) => {
-    if (!closed && !req.destroyed && req.writable) req.write(frame(msg))
+    if (!closed && !req.destroyed && req.writable) {
+      quiet.trace?.frame("out", msg)
+      req.write(frame(msg))
+    }
   }
   const close = () => {
     if (closed) return
@@ -2589,8 +3435,7 @@ async function runOnce({ tok, base, id, tools, conv, convID, signal, maxMode, pa
     book.done()
     return { error: failure(o.status, Buffer.concat(chunks).toString("utf8").slice(0, 1 << 20)) }
   }
-  // a Run Cursor stops answering ends, as a retained one does (#2672)
-  const it = decode(new Quiet(NATIVE_LIMITS, close).frames(frames(req)), {
+  const it = decode(quiet.frames(frames(req)), {
     send,
     blobs,
     tools,
@@ -2598,10 +3443,17 @@ async function runOnce({ tok, base, id, tools, conv, convID, signal, maxMode, pa
     close,
     stepUsage: book.own,
     owedUsage: book.owed,
+    note: (name) => quiet.trace?.event(name),
+    search: search ? () => quiet.trace?.searchAsked() : null,
+    scaleKey: scale ?? StepScale.key(tok, convID),
   })
   const wrapped = (async function* () {
     try {
-      yield* it
+      for await (const v of it) {
+        if (v?.error) quiet.failed(v.error)
+        else if (v?.stop) quiet.ended()
+        yield v
+      }
     } finally {
       close()
       book.done()
@@ -2625,7 +3477,10 @@ async function runOnce({ tok, base, id, tools, conv, convID, signal, maxMode, pa
 
 // decode follows the server's messages into the answer's pieces until the
 // turn ends, or the model has made its tool calls.
-async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage, owedUsage }) {
+// countMisses: stateless steps in a row whose own count didn't come in
+// usageWait (decode's tail)
+const countMisses = { n: 0 }
+async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage, owedUsage, note, search, scaleKey = "", countWait = NATIVE_LIMITS.countWait, usageWait = NATIVE_LIMITS.usageWait }) {
   let calls = 0
   // answered: the step's calls answered here (a refusal, the MCP tool
   // list), which Cursor's count of the step's calls takes in too (#142)
@@ -2633,15 +3488,45 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
   // ended: Cursor said what the turn used
   let ended = false
   let listed = 0
+  // what Cursor said of the step's calls: those it completed by itself
+  // count toward listed too, and never come as an exec (plugins#550)
+  const step = new StepCalls(fields)
   // stepDone is whether every call the step listed has come. A step whose
   // calls were all answered here goes on on Cursor's side, under a count of
   // its own.
   const stepDone = () => {
-    if (!listed || calls + answered < listed) return false
+    if (!listed || calls + answered + step.completed < listed) return false
     if (calls > 0) return true
     listed = 0
     answered = 0
+    step.nextStep()
+    steps++
     return false
+  }
+  // The Run's model calls so far (steps), and Cursor's count of each
+  // (ModelCallCompletedUpdate, 31), in order (modelCounts). A step's own
+  // comes just after its tool count (plugins#1615), so once its calls are
+  // all in the step waits for it (handing, tail), up to usageWait; the Run
+  // was closed before it came, and a step kept for its conversation said 0.
+  let steps = 1
+  const modelCounts = []
+  let handing = false
+  // earlierCounts: the counts of this Run's steps whose calls were all
+  // answered here, which go apart, as magpie_deferred
+  let earlierCounts = null
+  const take31 = (uf) => {
+    if (!ended && uf.some((f) => f.num >= 2 && f.num <= 6)) modelCounts.push(usageOf(uf, 1))
+  }
+  // own: the step's prompt is Cursor's count of its one model call (a
+  // ModelCallCompletedUpdate, or a turn's end after one call), which the
+  // conversation's estimate is scaled by (plugins#1615)
+  let ownCount = false
+  const own = () => {
+    if (counted || ended || modelCounts.length < steps) return
+    usage = modelCounts.at(-1)
+    counted = true
+    ownCount = true
+    for (const u of modelCounts.slice(0, -1)) earlierCounts = addUsage(earlierCounts, u)
   }
   let said = 0
   // wrote: the reply's text alone; a turn of thinking only says nothing
@@ -2669,7 +3554,23 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
     // a prompt counted from the events
     if (!counted && !usage.input && !usage.cacheRead && !usage.cacheWrite) usage.input = estimate
     const prompt = usage.input + usage.cacheRead + usage.cacheWrite
+    if (ownCount) stepScale.learn(scaleKey, prompt, estimate)
     const deferred = more && more.input + more.output + more.cacheRead + more.cacheWrite > 0
+    const deferredUsage = deferred
+      ? {
+          magpie_deferred: {
+            prompt_tokens: more.input + more.cacheRead + more.cacheWrite,
+            completion_tokens: more.output,
+            cached_tokens: more.cacheRead,
+            cache_write_tokens: more.cacheWrite,
+          },
+        }
+      : {}
+    // a tool step owed to a later one says 0, or under the estimate switch
+    // (plugins#1615) the estimate, marked so magpie records none of it
+    if (calls > 0 && prompt === 0 && !usage.output && estimate > 0 && estimateSteps()) {
+      return { stop: "tool_calls", usage: estimatedUsage(stepScale.scaled(scaleKey, estimate), deferredUsage) }
+    }
     return {
       stop: calls > 0 ? "tool_calls" : "stop",
       usage: {
@@ -2678,16 +3579,7 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
         total_tokens: prompt + usage.output,
         prompt_tokens_details: { cached_tokens: usage.cacheRead, cache_write_tokens: usage.cacheWrite },
         ...(usage.reasoning ? { completion_tokens_details: { reasoning_tokens: usage.reasoning } } : {}),
-        ...(deferred
-          ? {
-              magpie_deferred: {
-                prompt_tokens: more.input + more.cacheRead + more.cacheWrite,
-                completion_tokens: more.output,
-                cached_tokens: more.cacheRead,
-                cache_write_tokens: more.cacheWrite,
-              },
-            }
-          : {}),
+        ...deferredUsage,
       },
     }
   }
@@ -2696,17 +3588,86 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
   // owed); and with what the conversation's earlier steps owed, which a
   // step that ends the turn waits for
   const settled = async () => {
-    if (calls > 0 && !ended && stepUsage) {
+    if (calls > 0 && !ended) own()
+    if (calls > 0 && !ended && !counted && stepUsage) {
       close?.()
       const u = await stepUsage().catch(() => null)
       if (u) usage = u
       counted = u === false || !!u
     }
-    return finish(owedUsage ? await owedUsage(calls === 0).catch(() => null) : null)
+    const more = owedUsage ? await owedUsage(calls === 0).catch(() => null) : null
+    return finish(earlierCounts ? addUsage(addUsage(ZERO(), more), earlierCounts) : more)
+  }
+  // tail reads on, for the step's own count only, until it comes, the
+  // stream ends or usageWait passes. Once 3 steps in a row had none in
+  // time, only every 10th waits, as the dashboard's misses go.
+  const tail = async () => {
+    if (calls === 0 || ended || counted || modelCounts.length >= steps) return
+    if (countMisses.n >= 3 && countMisses.n % 10 !== 0) return void countMisses.n++
+    const until = Date.now() + usageWait
+    while (modelCounts.length < steps) {
+      const ms = until - Date.now()
+      if (ms <= 0) return void countMisses.n++
+      const next = Promise.resolve(it.next())
+      next.catch(() => {})
+      let timer
+      const r = await Promise.race([next, new Promise((res) => {
+        timer = setTimeout(() => res({ cut: true }), ms)
+        timer.unref?.()
+      })]).finally(() => clearTimeout(timer))
+      if (r.cut) return void countMisses.n++
+      if (r.done || r.value.end) return
+      try {
+        for (const m of fields(r.value.data)) if (m.num === 1) for (const u of fields(m.data)) if (u.num === 31) take31(fields(u.data))
+      } catch {
+        return
+      }
+    }
+    countMisses.n = 0
   }
   const closeExec = (id) => send(pb().bytes(5, pb().bytes(1, pb().varint(1, id))).done())
+  // A step whose calls came and whose count never does: Cursor sent the
+  // calls and then only heartbeats (plugins#550, the fifth trace: two
+  // calls, no count, 240 s of heartbeats until quiet). Once countWait has
+  // passed since Cursor's last frame that wasn't a heartbeat, with no call
+  // still being written, the calls that came are the step's. Heartbeats
+  // never move the deadline: they are all such a Run sends.
+  const it = (stream[Symbol.asyncIterator] ?? stream[Symbol.iterator]).call(stream)
+  let heardAt = Date.now()
+  const read = async () => {
+    const next = Promise.resolve(it.next())
+    if (!calls || listed || step.writing) return next
+    next.catch(() => {}) // a read left behind by the cut fails unheard
+    let timer
+    const cut = new Promise((r) => {
+      timer = setTimeout(() => r({ cut: true }), Math.max(0, heardAt + countWait - Date.now()))
+      timer.unref?.()
+    })
+    try {
+      return await Promise.race([next, cut])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const beat = (data) => {
+    try {
+      const ms = fields(data)
+      return ms.length > 0 && ms.every((m) => m.num === 1 && fields(m.data).every((u) => u.num === 13))
+    } catch {
+      return false
+    }
+  }
   try {
-    for await (const f of stream) {
+    for (;;) {
+      const r = await read()
+      if (r.cut) {
+        note?.("no count")
+        yield await settled()
+        return
+      }
+      if (r.done) break
+      const f = r.value
+      if (f.end || !beat(f.data)) heardAt = Date.now()
       if (f.end) {
         const e = failure(200, f.data)
         if (e.status < 200 || e.status > 299) yield { error: e }
@@ -2715,10 +3676,15 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
         return
       }
       for (const m of fields(f.data)) {
+        if (handing && m.num !== 1) continue
         switch (m.num) {
           case 1: // interaction_update
             for (const u of fields(m.data)) {
               const uf = fields(u.data)
+              if (handing) {
+                if (u.num === 31) take31(uf)
+                continue
+              }
               switch (u.num) {
                 case 1: {
                   // text
@@ -2743,6 +3709,8 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
                 case 14: // turn ended, with what it used
                   usage = usageOf(uf)
                   ended = true
+                  // one model call's count; a Run of several counts them all
+                  ownCount = steps === 1 && [1, 3, 4].some((n) => uf.some((f) => f.num === n))
                   if (calls === 0) {
                     // nothing written and nothing called: an empty reply,
                     // which the client asks again, not a finished turn
@@ -2752,10 +3720,18 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
                   break
                 case 27: // how many tool calls the step makes, sent before or after them
                   listed = pbNum(uf, 1)
-                  if (stepDone()) {
-                    yield await settled()
-                    return
-                  }
+                  step.listed()
+                  if (stepDone()) handing = true
+                  break
+                case 31: // model_call_completed: a model call's own token usage
+                  take31(uf)
+                  break
+                case 2: // a call started on the client
+                case 3: // a call completed: by Cursor itself when it never started here
+                case 7: // a call the model is writing
+                  // still named in an empty reply's list: only their ids are read
+                  count(seen.updates, u.num)
+                  if (step.update(u.num, uf) && (note?.("completed by Cursor"), stepDone())) handing = true
                   break
                 default:
                   count(seen.updates, u.num)
@@ -2764,18 +3740,31 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
             break
           case 2: {
             // exec_server_message: the server asks the client to run something
-            const call = exec(m.data, tools, send, closeExec, seen.refused)
+            const sw = search ? step.searchWrite(m.data) : null
+            if (!sw) step.exec(m.data)
+            const call = exec(m.data, tools, send, closeExec, seen.refused, false, sw)
             if (call) {
               said += call.args.length
               yield { tool: { index: calls++, ...call } }
-            } else if (!fields(m.data).some((e) => e.num === 10)) answered++
-            if (stepDone()) {
-              // every call made: the caller runs them
-              yield await settled()
-              return
-            }
+            } else if (!sw && !fields(m.data).some((e) => e.num === 10)) answered++
+            // every call made: the caller runs them
+            if (stepDone()) handing = true
             break
           }
+          case 3:
+            // conversation_checkpoint_update: Cursor's state. Once the step
+            // has its count after the calls, a state waiting on just the
+            // calls handed to the caller is a step Cursor has finished: what
+            // more the count says will not come (plugins#550). An announced
+            // MCP call without an exec or completion must still be awaited,
+            // even if this checkpoint omits it.
+            if (listed && step.listedAfter && !step.pendingMcp && calls > 0 && pendingCalls(m.data, fields) === calls) {
+              note?.("waited on")
+              handing = true
+              break
+            }
+            count(seen.messages, m.num)
+            break
           case 4: {
             // kv_server_message: a blob wanted, or one to keep
             const kv = fields(m.data)
@@ -2793,9 +3782,29 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
             }
             break
           }
+          case 7: {
+            // interaction_query: Cursor's own web search or fetch, approved under the
+            // web-search test switch (plugins#635); anything else, or the
+            // switch off, goes unanswered as before
+            const q = search ? webSearchQuery(m.data, fields) : null
+            if (!q) {
+              count(seen.messages, m.num)
+              break
+            }
+            search()
+            send(webSearchAnswer(pb, q))
+            break
+          }
+          case 8:
+            break
           default:
             count(seen.messages, m.num)
         }
+      }
+      if (handing) {
+        await tail()
+        yield await settled()
+        return
       }
     }
     if (calls > 0) {
@@ -2806,7 +3815,10 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
   } catch (e) {
     // gone quiet is no answer, calls or not: the step's count never came
     if (e?.quiet) {
-      yield { error: { status: e.status, message: e.message } }
+      // with what came of the step's calls, as the native path's batch
+      // error says it (plugins#550)
+      const batch = calls || listed ? `; the step's tool count ${listed || "not sent"}: ${calls} calls came, ${answered} answered here, ${step.completed} completed by Cursor` : ""
+      yield { error: { status: e.status, message: batch ? e.message.replace(/( \(try again\))?$/, batch + "$1") : e.message } }
       return
     }
     if (calls > 0 && /EOF/.test(e?.message ?? "")) {
@@ -2814,6 +3826,9 @@ async function* decode(stream, { send, blobs, tools, estimate, close, stepUsage,
       return
     }
     yield { error: { status: 502, message: "the reply broke off: " + (e?.message ?? e) } }
+  } finally {
+    // not waited for: after a cut, the read left behind ends with the Run
+    Promise.resolve(it.return?.()).catch(() => {})
   }
 }
 
@@ -2843,7 +3858,8 @@ function emptyWhy(how, seen, usage) {
 // exec answers what the server asks the client to run: a call of the
 // caller's tools is returned, the list of them is given, and anything else
 // is refused.
-function exec(msg, tools, send, closeExec, refused, native = false) {
+function exec(msg, tools, send, closeExec, refused, native = false, searchSpill = null) {
+  const startedAt = Date.now()
   const es = native ? nativeFields(msg) : fields(msg)
   // ExecServerMessage.id is a proto3 uint32: an omitted field means zero.
   // Explicit malformed fields must not acquire that valid default.
@@ -2869,11 +3885,12 @@ function exec(msg, tools, send, closeExec, refused, native = false) {
     nativeCall ??= call
   }
   const answer = (num, res) => {
-    send(pb().bytes(2, pb().varint(1, id).str(15, execID).bytes(num, res)).done())
+    const elapsed = Math.max(0, Math.min(0x7fffffff, Date.now() - startedAt))
+    send(pb().bytes(2, pb().varint(1, id).str(15, execID).varint(39, elapsed).bytes(num, res)).done())
     closeExec(id)
   }
   const unavailable = () => {
-    const kind = es.find((e) => ![1, 15, 19, 55].includes(e.num))?.num ?? 0
+    const kind = es.find((e) => !EXEC_META.has(e.num))?.num ?? 0
     refused?.set(kind, (refused.get(kind) ?? 0) + 1)
     send(pb().bytes(5, pb().bytes(2, pb().varint(1, id).str(2, "not available"))).done())
     closeExec(id)
@@ -2882,6 +3899,16 @@ function exec(msg, tools, send, closeExec, refused, native = false) {
   // A foreign/unregistered MCP or approval flow is unavailable to this bridge.
   // Refuse it like a native shell request, then let the model continue.
   if (nativeUnavailable) return unavailable()
+  if (searchSpill) {
+    // AgentClientMessage field 2 (exec reply) -> write_result (field 3) ->
+    // rejected (field 6: path 1, reason 2). Unlike an exec throw ("not
+    // available", outer field 5 -> throw field 2, which aborts Cursor's search
+    // step), WriteResult.rejected tells Cursor no spill file was written so
+    // Cursor omits spill-file references and still returns the inline
+    // WebSearchResult summary in tool_call_completed (18).
+    answer(3, pb().bytes(6, pb().str(1, searchSpill.path).str(2, "not available")))
+    return null
+  }
   for (const e of es) {
     switch (e.num) {
       case 11: {
@@ -2946,6 +3973,11 @@ const maxOnly = new Set()
 // requires Max Mode to be enabled. …"
 const maxRequired = (msg) => /max[ _]mode[ _]required|requires max mode/i.test(String(msg ?? ""))
 
+// refusesAccount is a refusal of the account, not of the request: signed
+// out, its limit, its region or Max Mode. Asked again another way, it is
+// refused the same.
+const refusesAccount = (e) => [401, 403, 429].includes(e?.status) || regional(String(e?.message ?? "")) || maxRequired(e?.message)
+
 // answerOf runs a chat completion on Cursor and answers it as one, streamed
 // or not.
 async function answerOf(auth, chat, signal, session = "") {
@@ -2974,16 +4006,33 @@ async function answerOf(auth, chat, signal, session = "") {
     const params = req.params
     let maxMode = req.maxMode || maxOnly.has(id)
     const conv = conversation(chat, tools)
-    let base = await agentURL(tok, false)
+    // what the estimate is scaled by: this conversation's last counted
+    // step, else its session's, else its model's (plugins#1615)
+    const scale = StepScale.scope(tok, { conversation: convID, session: sessionKeyOf(chat, session), model: id })
+    let { url: base, forceH1 } = await agentConfig(tok, false)
     const once = async () => {
       // Retention is an optimization. Admission pressure or unavailable ownership
       // uses the original history builder/decoder without cancelling a live parent.
       const native = prepared.fallback ? null : nativeSessions.create(prepared, { id, maxMode, params }, { pb, exec, usageOf, failure })
-      const args = { tok, base, id, tools, conv, convID, signal, maxMode, params }
-      let response = native ? await runNative({ ...args, native }) : await runOnce(args)
+      if (native) native.scale = scale
+      const args = { tok, base, forceH1, id, tools, conv, convID, signal, maxMode, params, scale }
+      let response = native ? await runNative({ ...args, native }) : await runOnce({ ...args, why: prepared.fallback || "retention capacity or reservation unavailable" })
+      // A Run that went on from a kept turn and failed before any output:
+      // Cursor refused the checkpoint, or lost what it names. The same
+      // request goes again from its own history, in this request, and the
+      // checkpoint is not used again (plugins#1402): it is let go, though a
+      // kept turn is otherwise lent, not used up (plugins#1735). A refusal
+      // of the account, its limit or its region is not about the
+      // checkpoint.
+      if (native?.from && response.error && !signal?.aborted && !refusesAccount(response.error)) {
+        prepared.refused = true
+        nativeSessions.refused(native.from.entry)
+        return once()
+      }
       const rebuild = async () => {
-        const fallback = await runOnce(args)
-        fallback.diagnostic = "stateless; bootstrap=imported-history; reason=" + (response.error?.continuityReason || "missing-batch-count")
+        const why = response.error?.continuityReason || "missing-batch-count"
+        const fallback = await runOnce({ ...args, why })
+        fallback.diagnostic = "stateless; bootstrap=imported-history; reason=" + why + "; " + resumeSaid(native ?? prepared)
         return fallback
       }
       // A missing or conflicting native batch count may be retried once,
@@ -2991,7 +4040,7 @@ async function answerOf(auth, chat, signal, session = "") {
       // Never repeat an uncertain tool write or progressive stream output.
       if (response.error?.retentionIneligible && !signal?.aborted) response = await rebuild()
       else if (native) response.rebuild = rebuild
-      response.diagnostic ??= "stateless; bootstrap=imported-history; reason=" + (prepared.fallback || "retention capacity or reservation unavailable")
+      response.diagnostic ??= "stateless; bootstrap=imported-history; reason=" + (prepared.fallback || "retention capacity or reservation unavailable") + "; " + resumeSaid(native ?? prepared)
       return response
     }
     r = await once()
@@ -3001,9 +4050,10 @@ async function answerOf(auth, chat, signal, session = "") {
       // not the region's agent host: once more over HTTP/2 there.
       const viaH1 = !!r.h1
       h1Until = 0
-      const fresh = await agentURL(tok, true)
-      if (fresh !== base || viaH1) {
-        base = fresh
+      const fresh = await agentConfig(tok, true)
+      if (fresh.url !== base || fresh.forceH1 !== forceH1 || (viaH1 && !fresh.forceH1)) {
+        base = fresh.url
+        forceH1 = fresh.forceH1
         r = await once()
       }
     }
@@ -3017,12 +4067,12 @@ async function answerOf(auth, chat, signal, session = "") {
       r = await once()
     }
   }
-  if (r.error) return errorResponse(r.error)
+  if (r.error) return errorResponse(poolsHint(tok, model, r.error))
   // A resumed owner may fail while submitting results. Surface that uncertain
   // write once; later history rebuilds never submit it again on that owner.
   const it = r.events
   let head = await it.next()
-  if (head.value?.error) return errorResponse(head.value.error)
+  if (head.value?.error) return errorResponse(poolsHint(tok, model, head.value.error))
   let events = {
     next() {
       if (head) { const value = head; head = null; return Promise.resolve(value) }
@@ -3045,11 +4095,11 @@ async function answerOf(auth, chat, signal, session = "") {
       let usage
       for await (const e of events) {
         if (e.error) {
-          if (!e.error.retentionIneligible || !r.rebuild || signal?.aborted) return errorResponse(e.error)
+          if (!e.error.retentionIneligible || !r.rebuild || signal?.aborted) return errorResponse(poolsHint(tok, model, e.error))
           const reason = e.error.continuityReason
           r = await r.rebuild()
-          if (r.error) return errorResponse(r.error)
-          if (reason) r.diagnostic = "stateless; bootstrap=imported-history; reason=" + reason
+          if (r.error) return errorResponse(poolsHint(tok, model, r.error))
+          if (reason) r.diagnostic = "stateless; bootstrap=imported-history; reason=" + reason + "; " + resumeSaid()
           events = r.events
           responseHeaders["X-Magpie-Cursor-Continuity"] = r.diagnostic
           retry = true
@@ -3089,7 +4139,8 @@ async function answerOf(auth, chat, signal, session = "") {
       else if (e.tool) ctl.enqueue(chunk({ tool_calls: [{ index: e.tool.index, id: e.tool.id, type: "function", function: { name: e.tool.name, arguments: e.tool.args } }] }))
       else if (e.stop) ctl.enqueue(chunk({}, e.stop, e.usage ? { usage: e.usage } : {}))
       else if (e.error) {
-        ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: e.error.message, code: e.error.status } })}\n\n`))
+        const err = poolsHint(tok, model, e.error)
+        ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: err.message, code: err.status } })}\n\n`))
         ctl.close()
       }
     },
@@ -3103,7 +4154,61 @@ async function answerOf(auth, chat, signal, session = "") {
 
 // ---- the plugin ---------------------------------------------------------------------------
 
-export async function CursorAuthPlugin() {
+export async function CursorAuthPlugin(input) {
+  // includedOnly is the user's INCLUDED_ONLY as magpie has it now, read at
+  // each usage reading so a change needs no restart; false outside magpie
+  const includedOnly = () => {
+    try {
+      return input?.magpie?.option?.(ID, INCLUDED_ONLY) === true
+    } catch {
+      return false
+    }
+  }
+  // reportCalls is the user's REPORT_CALLS as magpie has it now, read at
+  // each calls reading so a change needs no restart; true outside magpie
+  const reportCalls = () => {
+    try {
+      return input?.magpie?.option?.(ID, REPORT_CALLS) !== false
+    } catch {
+      return true
+    }
+  }
+  // the folder a failed Run's trace goes to, read at each Run's start;
+  // "" with Wire trace off, and outside magpie, which has no such option
+  // (OpenCode's directory is the project's, never written to)
+  setWireTrace(() => {
+    try {
+      return input?.magpie?.option?.(ID, WIRE_TRACE) === true && input.directory ? join(input.directory, "cursor-traces") : ""
+    } catch {
+      return ""
+    }
+  })
+  // the checkpoint-resume switch (plugins#1402), read at each request: on
+  // unless the user turned it off (and outside magpie, which has no options)
+  setCheckpointResume(() => {
+    try {
+      return input?.magpie?.option?.(ID, CHECKPOINT_RESUME) !== false
+    } catch {
+      return false
+    }
+  })
+  // the estimate switch (plugins#1615): off unless the user turned it on
+  // (and outside magpie, which has no options)
+  setEstimateSteps(() => {
+    try {
+      return input?.magpie?.option?.(ID, ESTIMATE_STEPS) === true
+    } catch {
+      return false
+    }
+  })
+  // the web-search test switch (plugins#635): the same folder, "" while off
+  setWebSearch(() => {
+    try {
+      return input?.magpie?.option?.(ID, WEB_SEARCH) === true && input.directory ? join(input.directory, "cursor-traces") : ""
+    } catch {
+      return ""
+    }
+  })
   return {
     auth: {
       provider: ID,
@@ -3136,6 +4241,48 @@ export async function CursorAuthPlugin() {
         { type: "oauth", label: "cursor-agent's sign-in", authorize: cliSignIn },
         { type: "api", label: "Cursor API key (cursor.com/dashboard → Integrations)" },
       ],
+      // magpie's own switches (input.magpie.option), read at each usage
+      // reading
+      options: [
+        {
+          key: INCLUDED_ONLY,
+          label: "Included usage only",
+          description:
+            "Keeps an account in routing only while its included usage lasts: once an included pool (Cursor Models, Other Models, a newer plan's Weekly) is used up, magpie moves its models to the next account until it resets, even if on-demand or free credit could pay.",
+        },
+        {
+          key: WIRE_TRACE,
+          label: "Wire trace",
+          description:
+            "For a bug report: when a Cursor request fails, saves the shape of what Cursor sent and what was sent back (each frame's kind, field numbers, size and time) to the cursor-traces folder in magpie's folder. No prompt or reply text, tool names or arguments, tokens, headers or account ids are written. The newest 20 are kept.",
+        },
+        {
+          key: WEB_SEARCH,
+          label: "Cursor web search (test)",
+          description:
+            "A test for plugins#635: lets Cursor search the web and fetch web pages itself and approves each search or fetch it asks for, and saves the trace of every request in which Cursor searched or fetched, as Wire trace does, whether it worked or not. Cursor's other tools stay refused.",
+        },
+        {
+          key: CHECKPOINT_RESUME,
+          label: "Checkpoint resume",
+          description:
+            "A conversation's next message goes on from what Cursor kept of the turn before, so its tool results stay in Cursor's prompt cache (plugins#1402). Anything else (an edited or compacted history, an image, a changed system prompt or tools) goes from the history. Off: every message goes from the history. X-Magpie-Cursor-Continuity says whether it was used.",
+          default: true,
+        },
+        {
+          key: ESTIMATE_STEPS,
+          label: "Estimate tool steps",
+          description:
+            "A tool step Cursor hasn't counted yet reports an estimate of its prompt instead of 0, so a client that compacts by prompt size (OpenCode) sees how full the context is. The estimate is scaled by how Cursor counted the conversation's last counted step, or after a compaction the session's or the model's. magpie still records only Cursor's own counts. Needs magpie v0.1.5137 or later.",
+        },
+        {
+          key: REPORT_CALLS,
+          label: "Report external calls",
+          description:
+            "Reads this Cursor account's calls made outside magpie (Cursor editor, cursor-agent) into magpie's Usage page. Turn off to opt out of external Cursor usage and its notional cost. Magpie's reading still moves on while off, so turning it back on reports calls from then on, not earlier ones.",
+          default: true,
+        },
+      ],
       // magpie's: how much of the plan's included usage is gone (the plan
       // is the one the sign-in read). The built-in's read, clean or not,
       // neither marked the account nor cleared it.
@@ -3146,14 +4293,30 @@ export async function CursorAuthPlugin() {
         } catch (e) {
           return { error: e.message, windows: [], signIn: "kept" }
         }
-        const [u, plan, bot] = await Promise.all([usage(tok, Object.keys(provider?.models ?? {})), planOf(tok), botUsage(tok)])
+        const info = planOf(tok)
+        const [u, { plan }, bot] = await Promise.all([usage(tok, Object.keys(provider?.models ?? {}), includedOnly(), info), info, botUsage(tok)])
         // Bot goes among magpie's three menu-bar rings: before Total, and
         // before an On-demand with no limit, which is only a dollar figure on
         // a ring that never fills (magpie #2213, Morganwan90). An On-demand
         // with a limit stays ahead of it: that is what can stop the account.
+        // Free credit goes after them, with Total: it is shown only.
         const last = (w) => w.name === "Total" || (w.name === "On-demand" && w.aside)
-        const windows = [...u.windows.filter((w) => !last(w)), ...bot, ...u.windows.filter(last)]
-        return { ...u, windows, ...(plan ? { plan } : {}), signIn: "kept" }
+        const { credits: free = [], ...read } = u
+        const windows = [...read.windows.filter((w) => !last(w)), ...bot, ...free, ...read.windows.filter(last)]
+        return { ...read, windows, ...(plan ? { plan } : {}), signIn: "kept" }
+      },
+      // magpie's: the account's calls from since (ms) on that didn't go
+      // through magpie, for its Usage page (callsOf), and with own those
+      // that did, marked own. With report_calls off, outside calls are
+      // left out: without own it asks nothing; with own it still lists
+      // this plugin's own conversations marked own. A failure is thrown:
+      // magpie reads them again from the same time.
+      async calls(getAuth, provider, { since = Date.now() - 30 * 86_400_000, own = false, signal } = {}) {
+        const external = reportCalls()
+        const wantOwn = own === true
+        if (!external && !wantOwn) return { calls: [] }
+        const tok = await tokenOf(await getAuth())
+        return { calls: await callsOf(tok, Math.max(0, Number(since) || 0), signal, wantOwn, { external }) }
       },
     },
     // the session the request is part of, for the conversation_id
@@ -3195,4 +4358,4 @@ export async function CursorAuthPlugin() {
 }
 
 // for tests
-export const _internal = { kvReply, listFor, lists, keychain, keychainToken, nativeTransport, onDemandOf,resetH1: () => (h1Until = 0), onH1: () => Date.now() < h1Until, resetTeam: () => { teamRead.at = 0; teamRead.info = null }, expireTeam: () => (teamRead.at = 0),H2, H1, h2Blocked, open, openH1, openH2, STEP_WAIT, stepUsage, usageKey, ledger, owed, flights, misses, unreadable, catalog, usable, request, modelsOf, tokensOf, maxRequired, conversationID, usageOf, sessionOf, SESSION, errorResponse, kept, poolBase, conversation, buildRun, decode, exec, fields, pb, pbValue, pbAny, frame, frames, failure, toolsOf, expiry }
+export const _internal = { poolsHint, poolsRead, mine, ownConversation, callsOf, slugFor, fromCatalog, credits, kvReply, listFor, lists, keychain, keychainToken, nativeTransport, onDemandOf,resetH1: () => (h1Until = 0), onH1: () => Date.now() < h1Until, resetTeam: () => { teamRead.at = 0; teamRead.info = null }, expireTeam: () => (teamRead.at = 0),H2, H1, h2Blocked, open, openH1, openH2, STEP_WAIT, stepUsage, usageKey, ledger, owed, flights, misses, unreadable, countMisses, catalog, usable, request, modelsOf, tokensOf, maxRequired, conversationID, usageOf, sessionOf, SESSION, errorResponse, kept, poolBase, conversation, buildRun, buildResume, decode, exec, fields, pb, pbValue, pbAny, frame, frames, failure, toolsOf, expiry }

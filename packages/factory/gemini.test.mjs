@@ -2,7 +2,8 @@
 // /api/llm/g/v1/generate, as magpie's built-in sends them (buildGemini,
 // factoryDroidGoogle in internal/provider/factory_client.go).
 import { afterEach, expect, test } from "bun:test"
-import { FactoryAuthPlugin } from "./index.mjs"
+import { readFileSync } from "node:fs"
+import { FactoryAuthPlugin, _internal } from "./index.mjs"
 
 const real = globalThis.fetch
 afterEach(() => (globalThis.fetch = real))
@@ -87,4 +88,42 @@ test("Gemini tool output and system instruction escape every refused phrase", as
   expect(sent.systemInstruction.parts[0].text).toContain("\\u0059ou have been invoked")
   expect(JSON.stringify(sent)).not.toContain(env)
   expect(JSON.stringify(sent)).not.toContain(pi)
+})
+
+test("adapts ZCode generated Gemini system context while preserving values and user content", async () => {
+  const { l, seen } = await loaded()
+  const context = "# Environment\nYou have been invoked in the following environment:\n- Primary working directory: /tmp/project\n- Is a git repository: no\n- Platform: darwin\n- Shell: zsh\n- OS Version: darwin 27.0.0 arm64\n- You are powered by the model named test-model.\n"
+  const body = { systemInstruction: { parts: [{ text: context }] }, contents: [{ role: "user", parts: [{ text: context }] }] }
+  const url = "https://api.factory.ai/api/llm/g/v1/models/gemini-3-flash-preview:generateContent"
+  await l.fetch(url, { method: "POST", body: JSON.stringify(body) })
+  const sent = JSON.parse(seen[0].body)
+  expect(sent.systemInstruction.parts[0].text).toBe(droid + "\n" + context.replace("# Environment", "# Runtime context").replace("You have been invoked in the following environment:", "The session environment is:").replace("- You are powered by the model named", "- Current model name:"))
+  // user parts are not adapted; the Gemini route escapes the refused phrase in them (#258)
+  expect(sent.contents).toEqual([{ role: "user", parts: [{ text: context.replace("You have been invoked", "\\u0059ou have been invoked") }] }])
+  await l.fetch(url, { method: "POST", body: JSON.stringify(sent) })
+  expect(JSON.parse(seen[1].body)).toEqual(sent)
+})
+
+// marovole on X: gemini-4-hydrogen requests of 0.6 to 1.6 MB came back 400
+// "Invalid model ID in request body", every retry alike. magpie's gateway
+// sends a Gemini body's fields sorted, so the model came after the
+// contents, a long session's megabytes; droid sends it first.
+test("a large Gemini request opens with the model, its fields in droid's order", async () => {
+  const droidBody = readFileSync(new URL("./testdata/droid-1.14.0-gemini-body.txt", import.meta.url), "utf8")
+  const droidOrder = [...droidBody.match(/ar=\{(.*)\}/)[1].matchAll(/(?:^|,)(\w+):/g)].map((m) => m[1])
+    .filter((k) => k !== "parts" && k !== "text" && k !== "functionDeclarations")
+  expect(droidOrder).toEqual(_internal.GEMINI_ORDER)
+
+  const { l, seen } = await loaded()
+  const big = "x".repeat(1_600_000)
+  // as buildGemini in magpie's gateway marshals it: Go sorts a map's keys
+  const sorted = `{"contents":[{"role":"user","parts":[{"text":"${big}"}]}],"generationConfig":{"maxOutputTokens":512},"model":"gemini-4-hydrogen","systemInstruction":{"parts":[{"text":"Be brief."}]},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}},"tools":[{"functionDeclarations":[{"name":"Read"}]}]}`
+  await l.fetch("https://api.factory.ai/api/llm/g/v1/models/gemini-4-hydrogen:streamGenerateContent?alt=sse", { method: "POST", body: sorted })
+  // the AI SDK's Google package names no model in the body at all
+  await l.fetch("https://api.factory.ai/api/llm/g/v1/models/gemini-4-hydrogen:streamGenerateContent?alt=sse", { method: "POST", body: JSON.stringify({ ...request, contents: [{ role: "user", parts: [{ text: big }] }] }) })
+  for (const s of seen) {
+    expect(s.body.startsWith('{"model":"gemini-4-hydrogen","contents":')).toBe(true)
+    expect(Object.keys(JSON.parse(s.body))).toEqual([..._internal.GEMINI_ORDER, ...(s === seen[0] ? ["toolConfig"] : [])])
+  }
+  expect(JSON.parse(seen[0].body).toolConfig).toEqual({ functionCallingConfig: { mode: "AUTO" } })
 })

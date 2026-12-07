@@ -60,11 +60,11 @@ test("a refused device token is rotated, saved, and the usage read with it", asy
   expect(await p.usage()).toEqual({
     plan: "pro",
     windows: [
-      { name: "Total credits", used: (100 * 45) / 170, display: "45 / 170 credits" },
-      { name: "Credits", used: 25, display: "25 / 100 credits", aside: true },
-      { name: "Add-on credits", used: 20, display: "10 / 50 credits", aside: true },
-      { name: "Shared credits", used: 50, display: "10 / 20 credits", aside: true },
-      { name: "Team", used: 20, display: "2 / 10 credits" },
+      { name: "Total credits", used: (100 * 45) / 170, display: "45 / 170 credits", amount: 45, limit: 170, unit: "credits" },
+      { name: "Credits", used: 25, display: "25 / 100 credits", amount: 25, limit: 100, unit: "credits", aside: true },
+      { name: "Add-on credits", used: 20, display: "10 / 50 credits", amount: 10, limit: 50, unit: "credits", aside: true },
+      { name: "Shared credits", used: 50, display: "10 / 20 credits", amount: 10, limit: 20, unit: "credits", aside: true },
+      { name: "Team", used: 20, display: "2 / 10 credits", amount: 2, limit: 10, unit: "credits", aside: true },
     ],
     signIn: "kept",
   })
@@ -115,8 +115,8 @@ test("snake_case fields, an expiry, units, and pools too thin to show", () => {
     plan: "Pro Trial",
     until: "2026-10-01T00:00:00.000Z",
     windows: [
-      { name: "Credits", used: 75, display: "1.5e+06 / 2e+06 tokens" },
-      { name: "Dedicated credits", used: 100, display: "9 / 5 credits" },
+      { name: "Credits", used: 75, display: "1.5e+06 / 2e+06 tokens", amount: 1500000, limit: 2000000, unit: "tokens", resetsAt: "2026-10-01T00:00:00.000Z" },
+      { name: "Dedicated credits", used: 100, display: "9 / 5 credits", amount: 9, limit: 5, unit: "credits", aside: true },
     ],
   })
   expect(_internal.when("2026-10-01T08:00:00+08:00")).toBe("2026-10-01T00:00:00.000Z")
@@ -141,13 +141,45 @@ test("a spent plan beside add-on credits left is no account used up (#454)", () 
     },
   })
   expect(u.windows).toEqual([
-    { name: "Total credits", used: (100 * 545) / 1400, display: "545 / 1400 credits" },
-    { name: "Credits", used: 100, display: "300 / 300 credits", aside: true },
-    { name: "Add-on credits", used: (100 * 245) / 1100, display: "245 / 1100 credits", aside: true },
+    { name: "Total credits", used: (100 * 545) / 1400, display: "545 / 1400 credits", amount: 545, limit: 1400, unit: "credits" },
+    { name: "Credits", used: 100, display: "300 / 300 credits", amount: 300, limit: 300, unit: "credits", aside: true },
+    { name: "Add-on credits", used: (100 * 245) / 1100, display: "245 / 1100 credits", amount: 245, limit: 1100, unit: "credits", aside: true },
   ])
   // what routing counts: the windows not set aside
   const counted = u.windows.filter((w) => !w.aside)
   expect(counted.map((w) => Math.round(100 - w.used))).toEqual([61])
+})
+
+// jzing.draw on Discord (2026-11-03): Qoder's own 我的用量 said 套餐内
+// Credits 1,817 / 2,000 (剩余 183, refreshing 2026-11-22) and 资源包
+// 2,400 / 3,400 (剩余 1,000), while magpie's Routing row said a bare
+// "剩余 15%" that matched neither. What the account has left together is
+// told with its count, each pool beside it with its own, and the plan's
+// with when it refreshes, so every figure Qoder shows is one magpie shows.
+test("the plan and the resource pack read as Qoder's own panel does, with counts and the plan's refresh", () => {
+  const u = _internal.parseUsage({
+    displayMode: "qoder",
+    qoderUsage: {
+      userType: "personal_professional",
+      expiresAt: 1795276800000, // 2026-11-22 00:00 +08:00
+      isQuotaExceeded: false,
+      userQuota: { total: 2000, used: 1817, remaining: 183, percentage: 0.9085, unit: "credits" },
+      addOnQuota: { total: 3400, used: 2400, remaining: 1000, percentage: 0.7059, unit: "credits" },
+    },
+  })
+  expect(u.plan).toBe("personal_professional")
+  expect(u.until).toBe("2026-11-21T16:00:00.000Z")
+  expect(u.windows).toEqual([
+    { name: "Total credits", used: (100 * 4217) / 5400, display: "4217 / 5400 credits", amount: 4217, limit: 5400, unit: "credits", resetsAt: "2026-11-21T16:00:00.000Z" },
+    { name: "Credits", used: (100 * 1817) / 2000, display: "1817 / 2000 credits", amount: 1817, limit: 2000, unit: "credits", aside: true, resetsAt: "2026-11-21T16:00:00.000Z" },
+    { name: "Add-on credits", used: (100 * 2400) / 3400, display: "2400 / 3400 credits", amount: 2400, limit: 3400, unit: "credits", aside: true },
+  ])
+  // what Qoder's panel says is left, pool by pool, is what magpie's counts leave
+  const left = (w) => w.limit - w.amount
+  expect(u.windows.map(left)).toEqual([1183, 183, 1000])
+  // routing counts the two together: 22% left, not the plan's 9%
+  const counted = u.windows.filter((w) => !w.aside)
+  expect(counted.map((w) => Math.round(100 - w.used))).toEqual([22])
 })
 
 test("one pool alone is shown as before, with nothing set aside", () => {
@@ -161,7 +193,8 @@ test("one pool alone is shown as before, with nothing set aside", () => {
       addOnQuota: { total: 600, used: 7, remaining: 593, percentage: 0.02, unit: "credits" },
     },
   })
-  expect(u.windows).toEqual([{ name: "Add-on credits", used: (100 * 7) / 600, display: "7 / 600 credits" }])
+  expect(u.windows).toEqual([{ name: "Add-on credits", used: (100 * 7) / 600, display: "7 / 600 credits", amount: 7, limit: 600, unit: "credits" }])
+  expect(u.plan).toBe("Free")
 })
 
 test("pools in different units are not added up", () => {
@@ -170,23 +203,30 @@ test("pools in different units are not added up", () => {
     qoderUsage: { userQuota: { total: 100, used: 100, unit: "tokens" }, addOnQuota: { total: 50, used: 0, unit: "credits" } },
   })
   expect(u.windows).toEqual([
-    { name: "Credits", used: 100, display: "100 / 100 tokens" },
-    { name: "Add-on credits", used: 0, display: "0 / 50 credits" },
+    { name: "Credits", used: 100, display: "100 / 100 tokens", amount: 100, limit: 100, unit: "tokens" },
+    { name: "Add-on credits", used: 0, display: "0 / 50 credits", amount: 0, limit: 50, unit: "credits" },
   ])
 })
 
 // the loader's fetch, as OpenCode's engine calls it, against a listing and
 // a chat reply
+// a refresh is answered with a new pair, counted in refreshes: a refused
+// job token is renewed once before the refusal is said (plugins#474)
 async function chat(listing, reply) {
   const auth = { ...account(), machineId: "m1", name: "One" }
-  globalThis.fetch = async (url) => {
+  const refreshes = []
+  globalThis.fetch = async (url, init = {}) => {
     const u = new URL(String(url))
     if (u.pathname.endsWith("/model/list")) return json(listing)
+    if (u.pathname === "/api/v1/jobToken/refresh") {
+      refreshes.push(JSON.parse(init.body).refresh_token)
+      return json({ token: "jt-two", refresh_token: "rt-two", expires_in: 3_600_000 })
+    }
     return reply()
   }
   const hooks = await QoderAuthPlugin({ client: { auth: { set: async () => {} } } })
   const l = await hooks.auth.loader(async () => auth)
-  return { fetch: l.fetch, hooks, auth }
+  return { fetch: l.fetch, hooks, auth, refreshes }
 }
 
 const LISTING = {
@@ -200,25 +240,29 @@ const LISTING = {
 
 const ASK = { method: "POST", body: JSON.stringify({ model: "qmodel", messages: [{ role: "user", content: "hi" }] }) }
 
+// Refused again after the one renewal a refusal gets: the job token was
+// renewed (the account's mark comes off, as the built-in's renewal took it
+// off), and the refusal is said as the built-in's 401, never "expired".
 test("a refused chat, 401 or 403, is the built-in's 401 and leaves the account unmarked", async () => {
   for (const status of [401, 403]) {
-    const { fetch } = await chat(LISTING, () => new Response("", { status }))
+    const { fetch, refreshes } = await chat(LISTING, () => new Response("", { status }))
     const res = await fetch(API_CHAT, ASK)
     expect(res.status).toBe(401)
-    expect(res.headers.get("X-Magpie-Sign-In")).toBe("kept")
+    expect(res.headers.get("X-Magpie-Sign-In")).toBe("renewed")
     expect((await res.json()).error.message).toBe("the sign-in lapsed — sign in again")
+    expect(refreshes).toEqual(["rt-one"])
   }
   // what Qoder says of the refusal is kept: a 401 just after signing in
   // has some other reason, and only Qoder's words tell it
   const said = await chat(LISTING, () => new Response(JSON.stringify({ message: "device not trusted" }), { status: 401 }))
   const r = await said.fetch(API_CHAT, ASK)
-  expect([r.status, r.headers.get("X-Magpie-Sign-In")]).toEqual([401, "kept"])
+  expect([r.status, r.headers.get("X-Magpie-Sign-In")]).toEqual([401, "renewed"])
   expect((await r.json()).error.message).toBe("the sign-in lapsed — sign in again (Qoder said 401: device not trusted)")
   // refused in the stream, before any answer: the same
   const sse = (v) => new Response(`data: ${JSON.stringify(v)}\n\n`, { headers: { "Content-Type": "text/event-stream" } })
   const { fetch } = await chat(LISTING, () => sse({ statusCodeValue: 403, body: "" }))
   const res = await fetch(API_CHAT, ASK)
-  expect([res.status, res.headers.get("X-Magpie-Sign-In")]).toEqual([401, "kept"])
+  expect([res.status, res.headers.get("X-Magpie-Sign-In")]).toEqual([401, "renewed"])
 })
 
 test("other refusals keep their status and say nothing of the sign-in", async () => {
@@ -552,4 +596,33 @@ test("a free account with no credits shows none left, not nothing", () => {
   // a pool that can't be read is no word that the account has none
   expect(_internal.parseUsage({ displayMode: "qoder", qoderUsage: { userType: "personal_standard", userQuota: { total: "0" } } }).windows).toEqual([])
   expect(_internal.parseUsage({ displayMode: "qoder", qoderUsage: { userType: "personal_standard" } }).windows).toEqual([])
+})
+
+test("usage's user is the card's name, and the accountId stays the identity (review #487, round 3)", async () => {
+  let auth = { ...account(), accountId: "one@x", cardName: "138****8000", phoneLabel: "138****8000" }
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url))
+    if (u.pathname === "/sash/api/v2/me/usage") return json(USAGE)
+    if (u.pathname === "/api/v1/deviceToken/refresh") return json({ token: "dt-new", refresh_token: "drt-new" })
+    return new Response("", { status: 404 })
+  }
+  const hooks = await QoderAuthPlugin({ client: { auth: { set: async ({ body }) => (auth = body) } } })
+  const u = await hooks.auth.usage(async () => auth)
+  expect(u.user).toBe("138****8000")
+  expect(auth.accountId).toBe("one@x")
+})
+
+test("the total renews with the plan's credits, so routing sees the reset (@tnt12231 on X)", () => {
+  // a Teams account: plan credits 2,336 / 3,000 renewing tomorrow, shared 0 / 1,000
+  const u = _internal.parseUsage({
+    displayMode: "qoder",
+    qoderUsage: {
+      userType: "teams",
+      expiresAt: "2026-11-13T05:04:00.000Z",
+      userQuota: { total: 3000, used: 2336, remaining: 664, unit: "credits" },
+      orgResourcePackage: { total: 1000, used: 0, remaining: 1000, unit: "credits" },
+    },
+  })
+  const counted = u.windows.filter((w) => !w.aside)
+  expect(counted.map((w) => [w.name, w.resetsAt])).toEqual([["Total credits", "2026-11-13T05:04:00.000Z"]])
 })

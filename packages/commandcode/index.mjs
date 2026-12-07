@@ -36,12 +36,48 @@ const MAX_TOKENS = 64000 // the CLI's max_tokens when none is asked
 // expected number to be <=200000 at params.max_tokens") — magpie's
 // CommandCodeMaxOutput
 const MAX_OUTPUT = 200_000
+// TypeSafe's System One, as the CLI asks it (command-code 1.88.2:
+// SYSTEM_ONE_ROUTE "/provider/v1/systemone", SYSTEM_ONE_MODELS
+// ["typesafe/jev"]): a decision model, which answers typed questions
+// ({state, questions}) with probabilities and holds no conversation. Its
+// list (/provider/v1/models) doesn't name it. SYSTEM_ONE_CLI is the CLI
+// whose request this is, sent as its x-command-code-version.
+const JEV = "typesafe/jev"
+const SYSTEM_ONE = BASE + "/systemone"
+const SYSTEM_ONE_CLI = "1.88.2"
+// the CLI's resolveSystemOneModel table
+const JEV_NAMES = { jev: JEV, "jev-latest": JEV, [JEV]: JEV, "typesafe-ai/jev": JEV }
+const JEV_MODEL = { id: JEV, name: "Jev", context: 0, decides: true }
 const ORIGINS = ["https://commandcode.ai", "https://staging.commandcode.ai"]
 const SIGN_IN_TIMEOUT = 10 * 60 * 1000
 
 const CHAT = "@ai-sdk/openai-compatible"
 const MESSAGES = "@ai-sdk/anthropic"
 const RESPONSES = "@ai-sdk/openai" // the Responses API, which magpie speaks to it on
+
+// SEARCH_TOOL are the models the Provider API runs a client's web search
+// tool for, by the path of the API they run it on: Command Code passes the
+// tool on to the model's vendor, and 12 of its 87 models searched in
+// M3chD09's run of every model (yetone/magpie#1590), its Claude models on
+// /messages alone and the rest on /responses alone; the others take the
+// tool and don't search, or have it stripped. magpie sends a search to a
+// model marked searchTool as the client sent it, on that API, and runs its
+// own search for every other model (plugins#1836).
+const SEARCH_TOOL = {
+  "claude-sonnet-5-5": "/messages",
+  "claude-haiku-5-5": "/messages",
+  "gpt-6-luna": "/responses",
+  "gpt-5.6-sol": "/responses",
+  "gpt-5.6-luna": "/responses",
+  "meta/muse-spark-1.2": "/responses",
+  "meta/muse-spark-1.2-contributor": "/responses",
+  "meta/muse-spark-1.3": "/responses",
+  "meta/muse-spark-1.3-contributor": "/responses",
+  "xai/grok-4.5": "/responses",
+  "xai/grok-4.6": "/responses",
+  "xai/grok-4.7": "/responses",
+}
+const NPM_OF = { "/chat/completions": CHAT, "/responses": RESPONSES, "/messages": MESSAGES }
 
 // ---- models -------------------------------------------------------------------
 
@@ -59,6 +95,43 @@ const THINK_OFF = new Set([
   "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-fast",
 ])
 const OFF_EFFORTS = ["none", "low", "high", "max"]
+
+// REASONING_BACK are the models the Provider API wants each earlier
+// assistant message's reasoning back from, in reasoning_content, on every
+// turn, not only a tool call's: Reflection's Beam (reflection/beam:free)
+// answers the second turn of a chat whose first reply has none 400
+// "Missing required parameter: 'messages[1].reasoning_content'", the
+// history another model made too, and takes it with something there
+// (EDwinpzy on magpie's Discord, 0.1.2717). Its list says nothing of it,
+// so any other model the Provider API asks the same of (REASONING_ASKED)
+// is asked once more with it filled, and remembered (reasoningAsked).
+const REASONING_BACK = /^reflection\/beam(?:[:-]|$)/i
+const REASONING_ASKED = /\breasoning_content\b[^"]{0,80}\b(?:missing|required|must be (?:passed|provided|included))|\b(?:missing|required)\b[^"]{0,80}\breasoning_content\b/i
+// NO_THOUGHT is the reasoning a message with none goes with: a turn
+// another model made, or one whose thinking the client kept nothing of.
+// Not blank: what is required may be read as missing when it is only
+// whitespace, and a period says nothing to the model.
+const NO_THOUGHT = "."
+const reasoningAsked = new Set()
+const wantsReasoning = (model) => REASONING_BACK.test(String(model ?? "")) || reasoningAsked.has(String(model ?? ""))
+
+// withReasoningBack is messages with each assistant message's reasoning
+// in reasoning_content: its own when it has some, the thinking it sent
+// back in reasoning, else NO_THOUGHT; the same array when none lacks it.
+function withReasoningBack(messages) {
+  if (!Array.isArray(messages)) return messages
+  let changed = false
+  const out = messages.map((m) => {
+    if (m?.role !== "assistant") return m
+    const own = m.reasoning_content
+    if (typeof own === "string" && own.trim()) return m
+    const r = typeof m.reasoning === "string" && m.reasoning.trim() ? m.reasoning : NO_THOUGHT
+    const { reasoning, ...rest } = m
+    changed = true
+    return { ...rest, reasoning_content: r }
+  })
+  return changed ? out : messages
+}
 
 // The plan's models when its list can't be asked: Claude on Messages, the
 // rest on chat completions. Pictures as models.dev has them (DeepSeek V4
@@ -226,7 +299,9 @@ function configModel(m) {
     ...(m.efforts?.length
       ? { reasoning: true, variants: Object.fromEntries(m.efforts.map((e) => [e, { reasoningEffort: e }])) }
       : {}),
-    tool_call: true,
+    tool_call: !m.decides,
+    // magpie's own field: a decision model, asked at /systemone
+    ...(m.decides ? { decides: true } : {}),
   }
 }
 
@@ -262,7 +337,22 @@ function runtimeModel(m) {
     variants: Object.fromEntries((m.efforts ?? []).map((e) => [e, { reasoningEffort: e }])),
     // magpie's plugin host reads it; the CLI calls the model free
     ...(FREE.has(m.id) ? { free: true } : {}),
+    // magpie's plugin host reads it: a decision model, asked at /systemone
+    ...(m.decides ? { decides: true } : {}),
+    // magpie's plugin host reads them: the other APIs the model is served
+    // on, and that its upstream runs a client's web search tool on its
+    // Messages or Responses API (SEARCH_TOOL)
+    ...(m.also?.length ? { also: m.also } : {}),
+    ...(m.searchTool ? { searchTool: true } : {}),
   }
+}
+
+// withJev is a plan's list with Jev, which Command Code's list doesn't
+// name: the CLI offers it to every plan, and Command Code answers for the
+// plan when it is asked.
+function withJev(out) {
+  if (!out[JEV]) out[JEV] = runtimeModel(JEV_MODEL)
+  return out
 }
 
 // liveModels is the Provider API's list, with the APIs each model is
@@ -273,8 +363,13 @@ function runtimeModel(m) {
 // and magpie gives every other model its maker's. The list says nothing
 // of pictures: a model takes them as the default list or the CLI's table (GO_MODELS)
 // says, and every Claude model does; of any other nothing is said, and
-// magpie answers from models.dev.
-async function liveModels(key) {
+// magpie answers from models.dev. A model of SEARCH_TOOL served on the API
+// it searches on is marked searchTool, with that API as also when it isn't
+// its first; under Zero Data Retention none is, as Command Code refuses
+// every built-in tool then (cmd_zdr_unsupported_tool) and magpie's own
+// search stands in (zdr, read at each listing: magpie lists again when
+// the switch changes).
+async function liveModels(key, zdr = false) {
   const res = await fetch(BASE + "/models", { headers: { Authorization: `Bearer ${key}`, "x-api-key": key } })
   if (!res.ok) throw new Error(`models: ${res.status}`)
   const body = await res.json()
@@ -292,6 +387,8 @@ async function liveModels(key) {
     // completions, Responses, Messages), as the built-in picks it
     if (eps.length) npm = eps.includes("/chat/completions") ? CHAT : eps.includes("/responses") ? RESPONSES : eps.includes("/messages") ? MESSAGES : CHAT
     const ctx = Number(m.context_length)
+    const on = SEARCH_TOOL[m.id]
+    const searches = !zdr && !!on && (eps.length ? eps.includes(on) : NPM_OF[on] === npm)
     out.push({
       id: m.id,
       name: m.name && m.name !== m.id ? m.name : m.display_name || k?.name || m.id,
@@ -299,6 +396,7 @@ async function liveModels(key) {
       images,
       npm,
       ...(THINK_OFF.has(m.id) ? { efforts: OFF_EFFORTS } : {}),
+      ...(searches ? { searchTool: true, ...(NPM_OF[on] !== npm ? { also: [NPM_OF[on]] } : {}) } : {}),
     })
   }
   if (!out.length) throw new Error("models: an empty list")
@@ -391,6 +489,28 @@ function listError(text) {
 
 // ---- the account --------------------------------------------------------------
 
+// SIGNED_OUT is what a key Command Code turns away says, in the words
+// magpie reads as a sign-in gone (signInGone): the account is marked
+// signed out, the gateway passes over it, and its row offers Sign in again
+// (blue12345655 on Discord: a signed-out account stayed "signed in", its
+// card saying only "Unauthorized", with no way to sign in again).
+const SIGNED_OUT = "Command Code's sign-in has expired; sign in again"
+
+// keyRefused says Command Code turns the key away for good: /alpha/whoami,
+// which answers every key it knows, refuses it (401 UNAUTHORIZED "Invalid
+// 'Authorization' header or token.", as every path answers a key it
+// doesn't know). Asked only after another path's 401 or 403, so a refusal
+// that is about a model or a plan, or a whoami that fails some other way,
+// leaves the account as it is.
+async function keyRefused(key) {
+  try {
+    await accountJSON("/alpha/whoami", key, 10_000)
+    return false
+  } catch (e) {
+    return e.status === 401 || e.status === 403
+  }
+}
+
 async function accountJSON(path, key, timeout = 15_000) {
   const res = await fetch(API + path, {
     headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
@@ -404,24 +524,34 @@ async function accountJSON(path, key, timeout = 15_000) {
   return res.json()
 }
 
-// The plan names, by planId prefix, the longest first, with the dollars of
-// credits each gives a month (the CLI's getPlanInfo; "individual-pro-v1"
-// is the old Pro, $80 of them).
+// The plan names, by planId prefix, the longest first, with the credits
+// each gives a month (the CLI's getPlanInfo; "individual-pro-v1" is the
+// old Pro, 80 of them), and whether those credits are usage-value units.
+// On Go, GOAT and Pro a credit is not a dollar: Command Code's usage limits
+// page (2026-10-31) says "on Go, GOAT and Pro, credits are usage-value
+// units - full-allowance models like GLM-5.2 get $1 of usage per credit,
+// and lower-allowance models draw proportionally more credits per dollar".
+// GOAT's 70 credits are the "up to $100" its pricing page says on a $100
+// model, and $70 on GLM-5.2; Pro's 80 are "up to $110" (plugins #556). The
+// windows billing/credits caps are counted in the same units (GOAT's 14
+// and 35). So the month of those plans is said in credits, not as a dollar
+// pool none of their models spends. Provider is pay as you go, $15 a
+// month for API access with no credits in it: no month of credits.
 const PLAN_NAMES = [
-  ["individual-provider", "Provider", 15],
-  ["individual-pro-v1", "Pro", 80],
-  ["individual-goat", "GOAT", 70],
+  ["individual-provider", "Provider", 0],
+  ["individual-pro-v1", "Pro", 80, "units"],
+  ["individual-goat", "GOAT", 70, "units"],
   ["individual-ultra", "Ultra", 300],
   ["individual-max", "Max", 150],
-  ["individual-pro", "Pro", 30],
-  ["individual-go", "Go", 10],
+  ["individual-pro", "Pro", 30, "units"],
+  ["individual-go", "Go", 10, "units"],
   ["teams-pro", "Teams Pro", 40],
 ]
 const NO_PLAN = "No plan"
 
 function planOf(id) {
   const s = String(id ?? "").toLowerCase().replaceAll("_", "-")
-  return PLAN_NAMES.find(([p]) => s.startsWith(p)) ?? ["", "", 0]
+  return PLAN_NAMES.find(([p]) => s.startsWith(p)) ?? ["", "", 0, ""]
 }
 
 const planName = (id) => planOf(id)[1]
@@ -493,6 +623,10 @@ function money(v) {
   return "$" + (v < 0 ? "-" : "") + s
 }
 
+// credits is an amount of usage-value credits to the cent, as money
+// rounds dollars, without the dollar sign.
+const credits = (v) => money(v).replace("$", "")
+
 // limits is the plan's 5-hour and weekly windows in a credits reply,
 // those it gives a cap.
 function limits(c) {
@@ -511,19 +645,27 @@ function limits(c) {
 }
 
 // allowanceOf makes a credits reply into the plan's windows: the 5-hour
-// and weekly limits, and the dollars as one more, used of the CLI's pool
-// (the plan's month of credits, or what is left of it if more, and the
-// bought and free ones) as its /usage bar is. The dollars, the plan's
-// whole allowance, go second, after the 5-hour window: magpie's account
-// line and menu bar show an account's first two windows, and with them
-// last the Credits bar was never there (01huadalang on Discord). A reply with neither windows
-// nor a plan tells a balance: a key's money, not an allowance. The month's
-// credits come back at until, the end of the plan's period
+// and weekly limits, and the month's credits as one more, used of the
+// CLI's pool (the plan's month of credits, or what is left of it if more,
+// and the bought and free ones) as its /usage bar is. The credits go
+// second, after the 5-hour window: magpie's account line and menu bar show
+// an account's first two windows, and with them last the Credits bar was
+// never there (01huadalang on Discord). On a plan whose credits are
+// usage-value units (Go, GOAT, Pro) the bar is the month's credits alone,
+// said as credits, and the bought and free ones, dollars at model cost
+// (the docs: "Buy extra credits at model cost"), are the account's
+// balance beside it, not added to a pool of another unit (plugins #556).
+// Its count goes as amount of limit in credits, so magpie adds several
+// accounts' credits up ("16.40 / 30 credits") where it puts them together,
+// as it does the Usage page's strip and a Routing fold (chen2652 on
+// magpie's Discord), rather than a mean of their shares. A reply with neither
+// windows nor a plan tells a balance: a key's money, not an allowance. The
+// month's credits come back at until, the end of the plan's period
 // (billing/subscriptions' currentPeriodEnd), when it is known
 // (yetone/magpie#2454).
 function allowanceOf(c, until) {
   const out = { windows: limits(c) }
-  const [, name, planMonthly] = planOf(c?.credits?.planId)
+  const [, name, planMonthly, unit] = planOf(c?.credits?.planId)
   if (name) out.plan = name
   let monthly = 0
   let left = 0
@@ -536,9 +678,17 @@ function allowanceOf(c, until) {
     left += n
     known = true
   }
-  if (known && planMonthly > 0) {
+  const reset = until ? { resetsAt: until } : {}
+  if (known && planMonthly > 0 && unit === "units") {
+    const pool = Math.max(planMonthly, monthly)
+    const extra = left - monthly
+    const spent = credits(pool - monthly)
+    const display = spent + " / " + credits(pool) + " credits"
+    out.windows.splice(1, 0, { name: "Credits", used: Math.min(100, (100 * (pool - monthly)) / pool), display, amount: Number(spent), limit: pool, unit: "credits", ...reset })
+    if (extra > 0) out.balance = money(extra)
+  } else if (known && planMonthly > 0) {
     const pool = Math.max(planMonthly, monthly) + left - monthly
-    out.windows.splice(1, 0, { name: "Credits", used: Math.min(100, (100 * (pool - left)) / pool), display: money(pool - left) + " / " + money(pool), ...(until ? { resetsAt: until } : {}) })
+    out.windows.splice(1, 0, { name: "Credits", used: Math.min(100, (100 * (pool - left)) / pool), display: money(pool - left) + " / " + money(pool), ...reset })
   } else if (known && !out.windows.length) out.balance = money(left)
   return out
 }
@@ -606,6 +756,9 @@ async function usage(key, saved) {
   ])
   const sub = read ?? saved
   let out = { windows: [] }
+  // a key whoami refuses too is signed out: said so, without the plan,
+  // which is no longer the key's to tell
+  if ((credits.e?.status === 401 || credits.e?.status === 403) && (await keyRefused(key))) return { out: { error: SIGNED_OUT, windows: [] }, gone: true }
   if (credits.e) out.error = credits.e.status ? statusText(credits.e.status) : credits.e.message
   else {
     // billing/credits leaves the plan out: the month of credits the pool
@@ -619,7 +772,7 @@ async function usage(key, saved) {
     if (sub.until) out.until = sub.until
     if (sub.renew) out.renew = sub.renew
   }
-  return { out, read }
+  return { out, read, clean: !credits.e }
 }
 
 // signedIn names a new key's account with whoami and reads its plan. Only
@@ -866,6 +1019,122 @@ function workPlace(h) {
   return place
 }
 
+// googleSchema is a tool's parameters as Command Code's gateway takes them
+// for a Google model. It converts the schema for Google (Vertex) and
+// refuses a $ref to anything but a direct child of the root's $defs or
+// definitions: 400 AI_UnsupportedFunctionalityError "Google schema
+// conversion only supports references to direct children of root-level
+// $defs or definitions … JSON Schema reference:
+// #/properties/func/properties/triggers/items" (kthink on Discord, dsh on
+// google/gemini-3.8-flash). Such a $ref is written out in place, with the
+// notes beside it kept, and a ref to "#/$defs/x" goes as it came. A ref
+// already being written out above it (a loop) becomes its target's type
+// alone, and so does one 32 deep, so a schema that refers to itself ends.
+// A ref that names nothing is left as it came. Only a Google model gets
+// this; every other model's schema goes as it came.
+const DEF_REF = /^#\/(?:\$defs|definitions)\/[^/]+$/
+const SCHEMA_MAPS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]
+const SCHEMA_ONE = ["items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema", "additionalItems"]
+const SCHEMA_LISTS = ["anyOf", "oneOf", "allOf", "prefixItems"]
+
+const isGoogle = (model) => /^google\/|(?:^|\/)gemini/i.test(String(model ?? ""))
+
+function pointerTarget(root, ref) {
+  if (ref !== "#" && !ref.startsWith("#/")) return undefined
+  let cur = root
+  for (let tok of ref.split("/").slice(1)) {
+    try {
+      tok = decodeURIComponent(tok)
+    } catch {}
+    tok = tok.replaceAll("~1", "/").replaceAll("~0", "~")
+    if (cur === null || typeof cur !== "object" || !Object.hasOwn(cur, tok)) return undefined
+    cur = cur[tok]
+  }
+  return cur
+}
+
+function googleSchema(schema) {
+  if (schema === null || typeof schema !== "object" || !JSON.stringify(schema).includes('"$ref"')) return schema
+  const root = schema
+  const walk = (s, open, depth) => {
+    if (Array.isArray(s)) return s.map((v) => walk(v, open, depth))
+    if (s === null || typeof s !== "object") return s
+    let out = s
+    if (typeof s.$ref === "string" && !(DEF_REF.test(s.$ref) && pointerTarget(root, s.$ref) !== undefined)) {
+      const t = pointerTarget(root, s.$ref)
+      if (t !== null && typeof t === "object" && !Array.isArray(t)) {
+        const { $ref, ...notes } = s
+        if (open.includes($ref) || depth >= 32) return typeof t.type === "string" ? { ...notes, type: t.type } : notes
+        return walk({ ...t, ...notes }, [...open, $ref], depth + 1)
+      }
+    }
+    out = { ...s }
+    for (const k of SCHEMA_MAPS)
+      if (out[k] && typeof out[k] === "object" && !Array.isArray(out[k]))
+        out[k] = Object.fromEntries(Object.entries(out[k]).map(([n, v]) => [n, walk(v, open, depth)]))
+    for (const k of SCHEMA_ONE) if (out[k] && typeof out[k] === "object") out[k] = walk(out[k], open, depth)
+    for (const k of SCHEMA_LISTS) if (Array.isArray(out[k])) out[k] = out[k].map((v) => walk(v, open, depth))
+    return out
+  }
+  return walk(schema, [], 0)
+}
+
+// noSurrogatePatterns is a tool's parameters with each pattern that names
+// a UTF-16 surrogate left out. Command Code turns the whole request away
+// for one: 400 "Invalid schema for function "mcp__rea__close_binary": a
+// surrogate-range regex is not a valid regex" (Roing, #1604), REA's
+// path guard ^[^\uD800-\uDFFF]*$, which WorkBuddy AI's DeepSeek refuses
+// too (#1080). A regex that matches code points has no surrogates to name,
+// so there is nothing to spell it as instead; the guard only narrows what
+// a call may hold, and the tool's server still checks it. Only a pattern
+// where a schema has one is looked at (a property named pattern, Grep's,
+// is a property), every other keyword and pattern goes as it came, and
+// the schema is copied where it changes, so the caller's is untouched.
+const SURROGATE = /\\\\|\\u(?:[dD][89a-fA-F][0-9a-fA-F]{2}|\{0*[dD][89a-fA-F][0-9a-fA-F]{2}\})|\\x\{0*[dD][89a-fA-F][0-9a-fA-F]{2}\}|[\uD800-\uDFFF]/gu
+const MAYBE_SURROGATE = /\\[ux]|[\uD800-\uDFFF]/u
+const namesSurrogate = (p) => MAYBE_SURROGATE.test(p) && [...p.matchAll(SURROGATE)].some((m) => m[0] !== "\\\\")
+
+const SCHEMA_KIND = new Map([...SCHEMA_MAPS.map((k) => [k, "map"]), ...SCHEMA_ONE.map((k) => [k, "one"]), ...SCHEMA_LISTS.map((k) => [k, "list"])])
+
+function noSurrogatePatterns(schema) {
+  const each = (s) => {
+    let out = s
+    for (let i = 0; i < s.length; i++) {
+      const v = walk(s[i])
+      if (v !== s[i]) (out === s ? (out = [...s]) : out)[i] = v
+    }
+    return out
+  }
+  const walk = (s) => {
+    if (s === null || typeof s !== "object") return s
+    if (Array.isArray(s)) return each(s)
+    let out = s
+    for (const k in s) {
+      const v = s[k]
+      if (k === "pattern") {
+        if (typeof v === "string" && namesSurrogate(v)) {
+          if (out === s) out = { ...s }
+          delete out.pattern
+        }
+        continue
+      }
+      const kind = SCHEMA_KIND.get(k)
+      if (!kind || v === null || typeof v !== "object") continue
+      let next = v
+      if (kind === "list") next = Array.isArray(v) ? each(v) : v
+      else if (kind === "one") next = walk(v)
+      else if (!Array.isArray(v))
+        for (const n in v) {
+          const w = walk(v[n])
+          if (w !== v[n]) (next === v ? (next = { ...v }) : next)[n] = w
+        }
+      if (next !== v) (out === s ? (out = { ...s }) : out)[k] = next
+    }
+    return out
+  }
+  return walk(schema)
+}
+
 // generateBody is a chat completion request as the CLI asks
 // /alpha/generate, with no structure, branch or status behind it. The
 // working directory and whether it is a git repository are the agent's as
@@ -923,12 +1192,13 @@ function generateBody(chat, place = {}) {
     if (parts.length) messages.push({ role: "user", content: parts })
   }
   flush()
+  const google = isGoogle(chat.model)
   const tools = (chat.tools ?? [])
     .filter((t) => t?.type === "function" && t.function?.name)
     .map((t) => ({
       name: t.function.name,
       description: t.function.description ?? "",
-      input_schema: t.function.parameters ?? { type: "object", properties: {} },
+      input_schema: noSurrogatePatterns(google ? googleSchema(t.function.parameters ?? { type: "object", properties: {} }) : t.function.parameters ?? { type: "object", properties: {} }),
     }))
   const params = {
     model: chat.model,
@@ -1067,8 +1337,7 @@ function streamError(e) {
 }
 
 // errorResponse is a failure as the built-in answered it, the account
-// kept: the built-in never marked a Command Code account lapsed, a 401 of
-// Command Code's among them.
+// kept (told then marks a 401 for a key whoami refuses).
 const errorResponse = ({ status, message, type }) =>
   new Response(JSON.stringify({ error: { message, type: type || "commandcode_error", code: status } }), {
     status,
@@ -1082,6 +1351,16 @@ function kept(res) {
   headers.delete("content-encoding")
   headers.set("X-Magpie-Sign-In", "kept")
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+}
+
+// told is an answer as kept gives it, but a 401 for a key whoami refuses
+// too says the sign-in expired, so magpie marks the account signed out and
+// offers to sign it in again. Any other 401 (a model, a plan) and every
+// other answer keep the account as the built-in did.
+async function told(key, res) {
+  const out = kept(res)
+  if (out.status === 401 && (await keyRefused(key))) out.headers.set("X-Magpie-Sign-In", "expired")
+  return out
 }
 
 // lines reads the reply a JSON object a line.
@@ -1257,19 +1536,210 @@ async function generate(key, chat, signal, place, zdr = false) {
 // providerBody is the chat completion chat as the Provider API is sent it,
 // or undefined when it goes as it came: off, magpie's none or a client's
 // "off", is "off" for a model that turns thinking off (THINK_OFF), and
-// left out for any other, which refuses both "none" and "off" (#334).
+// left out for any other, which refuses both "none" and "off" (#334). A
+// Google model's tools have the $refs Google can't take written out
+// (googleSchema), and every model's a pattern naming a surrogate left out
+// (noSurrogatePatterns). A model that wants its reasoning back
+// (wantsReasoning) has it on each assistant message (withReasoningBack).
 function providerBody(chat) {
+  let out = chat
+  if (wantsReasoning(chat?.model)) {
+    const messages = withReasoningBack(chat.messages)
+    if (messages !== chat.messages) out = { ...chat, messages }
+  }
   const e = chat?.reasoning_effort
-  if (e !== "none" && e !== "off") return undefined
-  const out = { ...chat }
-  if (THINK_OFF.has(chat.model)) out.reasoning_effort = "off"
-  else delete out.reasoning_effort
-  return e === out.reasoning_effort ? undefined : JSON.stringify(out)
+  if ((e === "none" || e === "off") && !(e === "off" && THINK_OFF.has(chat.model))) {
+    out = { ...out }
+    if (THINK_OFF.has(chat.model)) out.reasoning_effort = "off"
+    else delete out.reasoning_effort
+  }
+  if (Array.isArray(chat?.tools)) {
+    const google = isGoogle(chat.model)
+    let changed = false
+    const tools = chat.tools.map((t) => {
+      const p = t?.function?.parameters
+      const g = noSurrogatePatterns(google ? googleSchema(p) : p)
+      if (g === p) return t
+      changed = true
+      return { ...t, function: { ...t.function, parameters: g } }
+    })
+    if (changed) out = { ...out, tools }
+  }
+  return out === chat ? undefined : JSON.stringify(out)
+}
+
+// systemOne asks Command Code's System One as the CLI asks it: the
+// question magpie sent ({model, state, questions}), its model as the CLI
+// names it, with the CLI's headers. Its answer ({model, answers, usage})
+// goes back as it came; a refusal as the built-in's are.
+async function systemOne(key, init, input, place, zdr) {
+  let ask
+  try {
+    const b = init.body ?? (input instanceof Request ? await input.clone().text() : undefined)
+    ask = JSON.parse(typeof b === "string" ? b : new TextDecoder().decode(b))
+    if (ask === null || typeof ask !== "object" || Array.isArray(ask)) throw 0
+  } catch {
+    return { res: errorResponse({ status: 400, message: "a decision model takes a JSON request, not a prompt" }) }
+  }
+  const model = JEV_NAMES[String(ask.model ?? "").toLowerCase()] ?? ask.model ?? JEV
+  const res = await fetch(SYSTEM_ONE, {
+    method: "POST",
+    headers: { ...generateHeaders(key, zdr, place), "x-command-code-version": SYSTEM_ONE_CLI },
+    body: JSON.stringify({ ...ask, model }),
+    signal: init.signal,
+  })
+  if (res.ok) return { res: kept(res) }
+  const text = (await res.text()).slice(0, 1 << 20)
+  return { res: errorResponse(failure(res.status, text)), go: GO_NO_API.test(text) }
+}
+
+// ---- web search: /alpha/web-search ------------------------------------------------
+
+// The CLI's web_search tool is run by Command Code's own service, not the
+// model's vendor, so it serves every model and every plan the CLI runs on
+// (commandcode.ai/docs/reference/tools#web; plugins#1836, boa-z). The CLI
+// asks it as it asks /alpha/generate: POST /alpha/web-search with its own
+// headers (buildCommandAuthHeaders, x-cmd-zdr: 1 under ZDR) and {query,
+// numResults, allowedDomains?, blockedDomains?}, numResults 1 to 10, 5
+// when none is asked (createWebSearchTool and clampNumResults, the same in
+// command-code 1.72.2 and 1.93.6). It answers {results: [{title, url,
+// snippet}]}; the CLI lists those and nothing else, and so does this.
+const WEB_SEARCH = API + "/alpha/web-search"
+const SEARCH_MIN_QUERY = 2
+const SEARCH_RESULTS = { min: 1, max: 10, none: 5 }
+
+// searchCount is the CLI's clampNumResults.
+const searchCount = (n) => {
+  const v = Number(n)
+  return Number.isFinite(v) && v > 0 ? Math.min(SEARCH_RESULTS.max, Math.max(SEARCH_RESULTS.min, Math.round(v))) : SEARCH_RESULTS.none
+}
+
+// webSearch is magpie's search hook (auth: this provider): the account
+// magpie chose, its query asked as the CLI asks it. A refusal throws its
+// status (401, 402, 403, 429…), which rests the account for search only.
+async function webSearch({ query, count } = {}, ctx = {}, magpie) {
+  const q = typeof query === "string" ? query.trim() : ""
+  if (q.length < SEARCH_MIN_QUERY) throw new Error(`a web search needs a query of at least ${SEARCH_MIN_QUERY} characters`)
+  const auth = await ctx.getAuth?.()
+  if (auth?.type !== "api" || !auth.key) throw new Error("not signed in to Command Code")
+  const key = await liveKey(auth)
+  const n = searchCount(count)
+  const res = await fetch(WEB_SEARCH, {
+    method: "POST",
+    headers: generateHeaders(key, zdrOn(magpie)),
+    body: JSON.stringify({ query: q, numResults: n }),
+    signal: ctx.abort,
+  })
+  if (!res.ok) {
+    const f = failure(res.status, (await res.text()).slice(0, 1 << 20))
+    const e = new Error(f.message)
+    e.status = f.status
+    const after = res.headers.get("retry-after")
+    if (after) e.retryAfter = after
+    throw e
+  }
+  const body = await res.json()
+  const rs = Array.isArray(body?.results) ? body.results : []
+  return rs
+    .filter((r) => r && typeof r === "object" && typeof r.url === "string" && r.url)
+    .slice(0, n)
+    .map((r) => ({ title: String(r.title ?? ""), url: r.url, text: String(r.snippet ?? "") }))
+}
+
+// ---- Claude Code's billing line ----------------------------------------------
+
+// BILLING_LINE is Claude Code's billing line, which opens its system prompt
+// (a block of its own, or the head of one): "x-anthropic-billing-header:
+// cc_version=…; cc_entrypoint=…; cch=…;", and with a first-party base URL
+// also cc_prompt_id, cc_prompt_index and cc_turn_index. It is for Anthropic,
+// and cch and the turn's fields change every turn (#1782, as kiro's #1774).
+const BILLING_LINE = /^x-anthropic-billing-header:[^\n]*(?:\n|$)/
+const BILLING_MARK = "x-anthropic-billing-header:"
+// MODEL_API are the paths a model is asked at, on any of the three APIs
+const MODEL_API = /\/(messages(\/count_tokens)?|responses|chat\/completions)\/?$/
+
+// bareContent is a message's content (a string or a list of parts) without
+// the billing line at its head: a part that was only the line goes, and one
+// with text after it keeps that text and its other fields, its cache mark
+// among them. It is the same value when there was no line.
+function bareContent(c) {
+  if (typeof c === "string") return c.replace(BILLING_LINE, "")
+  if (!Array.isArray(c)) return c
+  let changed = false
+  const out = c.flatMap((p) => {
+    if (typeof p?.text !== "string" || !BILLING_LINE.test(p.text)) return [p]
+    changed = true
+    const rest = p.text.replace(BILLING_LINE, "")
+    return rest ? [{ ...p, text: rest }] : []
+  })
+  return changed ? out : c
+}
+const isEmpty = (c) => c === "" || (Array.isArray(c) && !c.length)
+
+// withoutBillingLine is a request body without Claude Code's billing line at
+// the head of its instructions, on each API a model is asked on: Anthropic's
+// messages (system), Responses (instructions, and input's system and
+// developer messages) and chat completions (messages' system and developer
+// messages). The upstream reads the instructions first, so with the line
+// there every turn's request differed from its first characters on and the
+// upstream's prefix cache missed on every call. The product's own clients
+// send nothing like it. A mention of it anywhere but the head of a block is
+// the caller's text and stays. The body is the same object when it had no
+// such line.
+function withoutBillingLine(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body
+  let out = body
+  const put = (k, v) => {
+    if (v === body[k]) return
+    if (out === body) out = { ...body }
+    if (isEmpty(v)) delete out[k]
+    else out[k] = v
+  }
+  if (body.system !== undefined) put("system", bareContent(body.system))
+  if (typeof body.instructions === "string") put("instructions", bareContent(body.instructions))
+  for (const k of ["messages", "input"]) {
+    if (!Array.isArray(body[k])) continue
+    let changed = false
+    const list = body[k].flatMap((m) => {
+      if (m?.role !== "system" && m?.role !== "developer") return [m]
+      const c = bareContent(m.content)
+      if (c === m.content) return [m]
+      changed = true
+      return isEmpty(c) ? [] : [{ ...m, content: c }]
+    })
+    if (!changed) continue
+    if (out === body) out = { ...body }
+    out[k] = list
+  }
+  return out
+}
+
+// billingLineGone is the body of a request to a model without Claude Code's
+// billing line (withoutBillingLine), or undefined when it goes as it came:
+// not a model's API, not JSON, or no such line in it.
+async function billingLineGone(input, init = {}) {
+  const req = input instanceof Request ? input : null
+  let path = ""
+  try {
+    path = new URL(req ? req.url : String(input)).pathname
+  } catch {}
+  if (!MODEL_API.test(path)) return undefined
+  let text = init.body ?? (req && req.method !== "GET" && req.method !== "HEAD" ? await req.clone().text() : undefined)
+  if (text instanceof ArrayBuffer || ArrayBuffer.isView(text)) text = new TextDecoder().decode(text)
+  if (typeof text !== "string" || !text.includes(BILLING_MARK)) return undefined
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  const bare = withoutBillingLine(body)
+  return bare === body ? undefined : JSON.stringify(bare)
 }
 
 // ---- the plugin ---------------------------------------------------------------
 
-export const _internal = { projectSlug, subsSeen, extraSeen, waits, liveKey, failure, goModels, refuses, GO_MODELS, GO_REFUSED, zdrOn }
+export const _internal = { googleSchema, noSurrogatePatterns, isGoogle, JEV, reasoningAsked, NO_THOUGHT, projectSlug, subsSeen, extraSeen, waits, liveKey, failure, goModels, refuses, GO_MODELS, GO_REFUSED, zdrOn, webSearch, searchCount, WEB_SEARCH }
 
 export async function CommandCodePlugin({ client, magpie } = {}) {
   // isGo keeps a key as Go's, for its models and endpoint: in the
@@ -1309,8 +1779,17 @@ export async function CommandCodePlugin({ client, magpie } = {}) {
             // the model) goes on to the agent as it came
             const zdr = zdrOn(magpie)
             if (zdr) headers.set(ZDR, "1")
-            const chatting = /\/chat\/completions$/.test(new URL(url).pathname)
+            const path = new URL(url).pathname
+            // a decision model's question (magpie's System One), as the
+            // CLI sends it: with the CLI's headers, not the chat's
+            if (/\/systemone\/?$/.test(path)) {
+              const { res, go } = await systemOne(key, init, input, place, zdr)
+              if (go) await isGo(key, (await getAuth()) ?? auth)
+              return res
+            }
+            const chatting = /\/chat\/completions$/.test(path)
             let chat
+            let stripped = false
             if (chatting) {
               try {
                 const b = init.body ?? (input instanceof Request ? await input.clone().text() : undefined)
@@ -1318,25 +1797,46 @@ export async function CommandCodePlugin({ client, magpie } = {}) {
               } catch {
                 return errorResponse({ status: 400, message: "a request that isn't JSON" })
               }
-              if ((await planNow(key, saved)) === "Go") return kept(await generate(key, chat, init.signal, place, zdr))
+              // without Claude Code's billing line, on the Provider API and
+              // Go's /alpha/generate alike (withoutBillingLine)
+              const sent = chat
+              chat = withoutBillingLine(chat)
+              stripped = chat !== sent
+              if ((await planNow(key, saved)) === "Go") return told(key, await generate(key, chat, init.signal, place, zdr))
             }
             // the Provider API's answer goes on as it came, the account
-            // kept: the built-in neither marked one lapsed nor cleared it
-            const body = chatting ? providerBody(chat) : undefined
-            const res = await (body === undefined
+            // kept, unless it is a 401 for a key whoami refuses (told)
+            const method = init.method ?? (input instanceof Request ? input.method : "POST")
+            // Anthropic's messages and Responses go as they came, but for
+            // Claude Code's billing line (billingLineGone)
+            const body = chatting ? providerBody(chat) ?? (stripped ? JSON.stringify(chat) : undefined) : await billingLineGone(input, init)
+            if (body !== undefined) headers.delete("content-length")
+            let res = await (body === undefined
               ? fetch(input, { ...init, headers })
-              : fetch(url, { ...init, method: init.method ?? (input instanceof Request ? input.method : "POST"), headers, body }))
+              : fetch(url, { ...init, method, headers, body }))
             if (res.ok) return kept(res)
+            let text = await res.text()
+            // a model asking for each earlier message's reasoning back, which
+            // its list doesn't say: it has it from now on, and this request
+            // is asked once more with it
+            if (chatting && res.status === 400 && REASONING_ASKED.test(text) && !wantsReasoning(chat?.model)) {
+              reasoningAsked.add(String(chat.model))
+              const again = providerBody(chat)
+              if (again !== undefined && again !== body) {
+                res = await fetch(url, { ...init, method, headers, body: again })
+                if (res.ok) return kept(res)
+                text = await res.text()
+              }
+            }
             // a Go key the plan wasn't known for (billing/subscriptions slow
             // or failing, nothing saved yet) is refused by the Provider API
             // (#969): it is Go from now on, and a chat completion is asked
             // again where Go is served
-            const text = await res.text()
             if (GO_NO_API.test(text)) {
               await isGo(key, (await getAuth()) ?? auth)
-              if (chatting) return kept(await generate(key, chat, init.signal, place, zdr))
+              if (chatting) return told(key, await generate(key, chat, init.signal, place, zdr))
             }
-            return kept(new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers }))
+            return told(key, new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers }))
           },
         }
       },
@@ -1356,14 +1856,16 @@ export async function CommandCodePlugin({ client, magpie } = {}) {
         { type: "oauth", label: "Command Code CLI's sign-in", authorize: cliSignIn },
         { type: "api", label: "API key (commandcode.ai/settings/keys)" },
       ],
-      // magpie's: the plan and how much of it is used
+      // magpie's: the plan and how much of it is used. A key Command Code
+      // turns away marks the account signed out ("expired"), and a clean
+      // read takes the mark off ("renewed": the CLI signed in again, its
+      // new key read live); a read that fails otherwise leaves it as it is
       async usage(getAuth) {
         const auth = await getAuth()
-        // signIn kept on each: the built-in's usage read never marked the
-        // account lapsed nor cleared it
         if (auth?.type !== "api" || !auth.key) return { error: "not signed in", signIn: "kept" }
         const md = auth.metadata ?? {}
-        const { out, read } = await usage(await liveKey(auth), md.plan ? { id: md.planId ?? "", plan: md.plan } : undefined)
+        const { out, read, gone, clean } = await usage(await liveKey(auth), md.plan ? { id: md.planId ?? "", plan: md.plan } : undefined)
+        if (gone) return { ...out, signIn: "expired" }
         // the plan read is saved with the key, so a start doesn't wait on
         // billing/subscriptions again, for the models, Go's endpoint or this
         if (read && (read.plan !== md.plan || read.id !== (md.planId ?? "")) && client?.auth?.set) {
@@ -1371,7 +1873,7 @@ export async function CommandCodePlugin({ client, magpie } = {}) {
             await client.auth.set({ path: { id: ID }, body: { ...auth, metadata: { ...md, plan: read.plan, planId: read.id } } })
           } catch {}
         }
-        return { ...out, signIn: "kept" }
+        return { ...out, signIn: clean ? "renewed" : "kept" }
       },
     },
     async config(config) {
@@ -1381,8 +1883,11 @@ export async function CommandCodePlugin({ client, magpie } = {}) {
         name: "Command Code Plan",
         npm: CHAT,
         api: BASE,
+        // magpie's own field: the provider answers System One (Jev) at
+        // its base's /systemone, through the fetch
+        decide: true,
         ...was,
-        models: { ...Object.fromEntries(MODELS.map((m) => [m.id, configModel(m)])), ...(was.models ?? {}) },
+        models: { ...Object.fromEntries([...MODELS, JEV_MODEL].map((m) => [m.id, configModel(m)])), ...(was.models ?? {}) },
       }
     },
     // the plan's list: the Provider API's, with what each model is served
@@ -1410,15 +1915,25 @@ export async function CommandCodePlugin({ client, magpie } = {}) {
           // the CLI's table stands in: magpie keeps the list it was told
           // last, as the built-in keeps the one it fetched last
           if (fell) out[FELL_BACK] = true
-          return out
+          return withJev(out)
         }
         try {
-          const out = Object.fromEntries((await liveModels(key)).filter((m) => keep(m.id)).map((m) => [m.id, runtimeModel(m)]))
-          if (Object.keys(out).length) return out
+          const out = Object.fromEntries((await liveModels(key, zdrOn(magpie))).filter((m) => keep(m.id)).map((m) => [m.id, runtimeModel(m)]))
+          if (Object.keys(out).length) return withJev(out)
         } catch {}
         // the default list stands in, less what the plan refuses
         const out = Object.fromEntries(Object.entries(provider.models ?? {}).filter(([id]) => keep(id)))
-        return Object.assign(out, { [FELL_BACK]: true })
+        return Object.assign(withJev(out), { [FELL_BACK]: true })
+      },
+    },
+    // magpie's web search APIs (Settings › Models › Web search): Command
+    // Code's own search, as the CLI's web_search asks it, signed in as one
+    // of this provider's accounts
+    search: {
+      commandcode: {
+        name: "Command Code",
+        auth: ID,
+        execute: (args, ctx) => webSearch(args, ctx, magpie),
       },
     },
   }

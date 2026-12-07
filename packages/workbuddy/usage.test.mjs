@@ -131,6 +131,12 @@ test("any refused status is an error with words", async () => {
   }
 })
 
+test("a successful but unreadable usage reply is the card's error, not empty credits", async () => {
+  const auth = { type: "oauth", access: "a", expires: later(), uid: "u" }
+  serve({ "/billing/meter/get-user-resource-summary": () => new Response("<html>gateway</html>") })
+  expect(await usageOf(WorkBuddyAuthPlugin, auth)).toEqual({ signIn: "kept", error: "unreadable reply <html>gateway</html>" })
+})
+
 test("a token near its end is renewed and saved, as the loader does", async () => {
   const sets = []
   const calls = serve({
@@ -234,6 +240,9 @@ test("each model's rate is its credits", async () => {
       hy3: [0, false],
       odd: [0, false],
       inf: [0, false],
+      // the speech models (#1617), which WorkBuddy names no price for
+      "workbuddy-tts": [0, false],
+      "workbuddy-transcribe": [0, false],
     })
   }
   const { creditsOf } = _internal
@@ -263,12 +272,12 @@ test("WorkBuddy AI's GLM models are text-only, its others and China's GLM keep i
   expect(await images(WorkBuddyAIAuthPlugin)).toEqual({
     "glm-5.3-flash": [false, false], "glm-5.3": [false, false], "glm-5.2": [false, false], "glm-6": [false, false],
     "deepseek-v4.1-flash": [true, true], "kimi-k3": [true, true], "gemini-3.5-flash": [true, true], "gpt-5.5": [true, true],
-    hy3: [false, false], "said-nothing": [false, false],
+    hy3: [false, false], "said-nothing": [false, false], "workbuddy-tts": [false, false], "workbuddy-transcribe": [false, false],
   })
   expect(await images(WorkBuddyAuthPlugin)).toEqual({
     "glm-5.3-flash": [true, true], "glm-5.3": [true, true], "glm-5.2": [true, true], "glm-6": [true, true],
     "deepseek-v4.1-flash": [true, true], "kimi-k3": [true, true], "gemini-3.5-flash": [true, true], "gpt-5.5": [true, true],
-    hy3: [false, false], "said-nothing": [false, false],
+    hy3: [false, false], "said-nothing": [false, false], "workbuddy-tts": [false, false], "workbuddy-transcribe": [false, false],
   })
   const { textOnly, SITES } = _internal
   // the family, by its id's start: not a model whose id only has glm in it
@@ -307,7 +316,10 @@ test("the credits that run out soonest, for routing to spend first (cdredfox on 
   })
   const auth = { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" }
   const u = await usageOf(WorkBuddyAIAuthPlugin, auth)
-  const w = u.windows.find((x) => x.name === "Credits")
+  // on the window that stops the account (the whole of a split summary's
+  // credits), as routing reads no window set aside
+  const w = u.windows.find((x) => !x.aside)
+  expect(w.name).toBe("Total credits")
   expect(w.runsOutAt).toBe("2036-10-12T16:39:27.000Z")
   expect(w.runsOut).toBe(232.4)
   // the lists are asked for as WorkBuddy's client asks: without the codes
@@ -422,7 +434,313 @@ test("a detail list that can't be read leaves the card as it was", async () => {
   })
   const u = await usageOf(WorkBuddyAIAuthPlugin, { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" })
   expect(u.error).toBeUndefined()
-  expect(u.windows[0]).toEqual({ name: "Credits", used: 100 * 17.6 / 2250, display: "17.6 / 2250", amount: 17.6, limit: 2250, unit: "credits" })
+  // the plan's base (Pro) apart from its Plan Bonus and the Bonus Pack, as usageOf says them
+  expect(u.windows.slice(0, 3)).toEqual([
+    { name: "Credits", used: 0, display: "0 / 1000", amount: 0, limit: 1000, unit: "credits", aside: true },
+    { name: "Extra credits", used: 100 * 17.6 / 1250, display: "17.6 / 1250", amount: 17.6, limit: 1250, unit: "credits", aside: true },
+    { name: "Total credits", used: 100 * 17.6 / 2250, display: "17.6 / 2250", amount: 17.6, limit: 2250, unit: "credits" },
+  ])
+})
+
+// akic404 on Discord: "workbuddy 积分总量可否分离套餐内的总量和赠送的总量？…
+// 算上那些已用过的赠送积分，每月第一天就看起来用了一大半了". The plan's own
+// credits are the packages WorkBuddy's client refreshes each cycle (its
+// onlyRefreshCodes), the rest only lapse; summed, CN_FREE_SUMMARY read
+// 281.99 / 3400 on a month whose plan credits were untouched.
+test("the plan's credits and the gifted ones are two windows, the plan's with its own cycle (akic404 on Discord)", () => {
+  const { SITES } = _internal
+  // the China build: the activity package (007, 赠送积分) apart from the
+  // month's plan base (008, 套餐基础积分)
+  expect(_internal.usageOf(CN_FREE_SUMMARY, "", SITES.workbuddy).windows).toEqual([
+    { name: "Credits", used: 0, display: "0 / 500", amount: 0, limit: 500, unit: "credits", aside: true },
+    { name: "Extra credits", used: (100 * 281.9999965) / 2900, display: "282 / 2900", amount: 281.9999965, limit: 2900, unit: "credits", aside: true },
+    { name: "Total credits", used: (100 * 281.9999965) / 3400, display: "282 / 3400", amount: 281.9999965, limit: 3400, unit: "credits" },
+  ])
+  // WorkBuddy AI: Pro is the plan's base; its Plan Bonus (037) and the
+  // Bonus Pack (006) are extra, as WorkBuddy's usage panel groups them
+  expect(_internal.usageOf(AI_SUMMARY, "", SITES["workbuddy-ai"]).windows.map((w) => [w.name, w.display, !!w.aside]))
+    .toEqual([["Credits", "0 / 1000", true], ["Extra credits", "17.6 / 1250", true], ["Total credits", "17.6 / 2250", false]])
+  // a summary of the plan's base alone keeps the one window, as before
+  expect(_internal.usageOf({ ...LIVE_SUMMARY, Packages: LIVE_SUMMARY.Packages.slice(0, 1) }, "", SITES["workbuddy-ai"]).windows.map((w) => w.name)).toEqual(["Credits"])
+  // and one of packages the client names nothing for (or none at all) too
+  expect(_internal.usageOf(PAID, "", SITES.workbuddy).windows.map((w) => [w.name, w.display])).toEqual([["Credits", "2500 / 10000"]])
+  // the plan's spent with extra ones left: those keep the account going, so
+  // the whole is what stops it, whichever kind is spent (ferock on Discord)
+  const spent = { ...CN_FREE_SUMMARY, Packages: [CN_FREE_SUMMARY.Packages[0], { ...CN_FREE_SUMMARY.Packages[1], CycleRemainCapacity: "0", CycleUsedCapacity: "500" }] }
+  expect(_internal.usageOf(spent, "", SITES.workbuddy).windows.map((w) => [w.name, w.display, !!w.aside]))
+    .toEqual([["Credits", "500 / 500", true], ["Extra credits", "282 / 2900", true], ["Total credits", "782 / 3400", false]])
+  // both spent: the whole stops it at 100%, as the summed window did
+  const all = { ...spent, Packages: [{ ...spent.Packages[0], CycleUsedCapacity: "2900" }, spent.Packages[1]] }
+  expect(_internal.usageOf(all, "", SITES.workbuddy).windows.map((w) => [w.name, w.used, !!w.aside])).toEqual([["Credits", 100, true], ["Extra credits", 100, true], ["Total credits", 100, false]])
+  // the free plan's monthly base (008) is the plan's on the China build only;
+  // WorkBuddy AI's client lists it among the packages that only lapse
+  expect(_internal.planCodes(CN_FREE_SUMMARY, SITES.workbuddy)("TCACA_code_008_cfWoLwvjU4")).toBe(true)
+  expect(_internal.planCodes(CN_FREE_SUMMARY, SITES["workbuddy-ai"])("TCACA_code_008_cfWoLwvjU4")).toBe(false)
+  // the subscription the summary names is the plan's, whatever its code
+  expect(_internal.planCodes({ SubscriptionPackageCode: "NEW_PLAN" }, SITES.workbuddy)("NEW_PLAN")).toBe(true)
+  expect(_internal.planCodes({ SubscriptionPackageCode: "" }, SITES.workbuddy)("")).toBe(false)
+})
+
+// Jiabubu on Discord (magpie 0.1.2738): a WorkBuddy account's card showed
+// the plan's credits only; its extra ones (a plan's bonus, bought, promo)
+// were nowhere. WorkBuddy's own usage panel (WorkBuddy AI 5.9.4,
+// resolveCreditGroup) has four kinds: the plan's base, the plan's bonus
+// (bonus28, bonusIntl), top-ups (009, 036, 038) and platform rewards
+// (activity, bonus29/30; gift and freeMon on WorkBuddy AI). The summary
+// says the same four as CreditGroups. Its bytes below are a real WorkBuddy
+// AI free account's, 2026-11-03 (ids left out).
+const GROUPS_SUMMARY = { Packages: [
+  { PackageCode: "TCACA_code_035_ArVxJcGDsm", CycleTotalCapacity: "100", CycleRemainCapacity: "99.81", CycleUsedCapacity: "0.19", CycleFrozenCapacity: "0", CapacityUnit: "credits", TotalCount: 1 },
+], TotalCredits: "99.81", SubscriptionPackageCode: "", SubscriptionPackageName: "Free", IsPaidUser: false, IsProtectedPriceUser: false, ProTrialStatus: 1, CreditGroups: [
+  { Kind: "plan_base", Name: "Plan Base Credits", CycleTotalCapacity: "100", CycleRemainCapacity: "99.81", CycleUsedCapacity: "0.19", CycleFrozenCapacity: "0", CapacityUnit: "credits", TotalCount: 1 },
+  { Kind: "plan_bonus", Name: "Plan Bonus Credits", CycleTotalCapacity: "0", CycleRemainCapacity: "0", CycleUsedCapacity: "0", CycleFrozenCapacity: "0", CapacityUnit: "credits", TotalCount: 0 },
+  { Kind: "addon", Name: "Top-up Credits", CycleTotalCapacity: "0", CycleRemainCapacity: "0", CycleUsedCapacity: "0", CycleFrozenCapacity: "0", CapacityUnit: "credits", TotalCount: 0 },
+  { Kind: "benefit", Name: "Platform Reward Credits", CycleTotalCapacity: "0", CycleRemainCapacity: "0", CycleUsedCapacity: "0", CycleFrozenCapacity: "0", CapacityUnit: "credits", TotalCount: 0 },
+] }
+
+test("extra credits are every kind but the plan's base, as WorkBuddy's own panel and CreditGroups say (Jiabubu on Discord)", () => {
+  const { SITES } = _internal
+  // the real free account: only the plan's base, one window as before
+  expect(_internal.usageOf(GROUPS_SUMMARY, "", SITES["workbuddy-ai"]).windows.map((w) => [w.name, w.display])).toEqual([["Credits", "0.19 / 100"]])
+  // a Pro account (LIVE_SUMMARY) with the four kinds filled in (not real
+  // bytes; the shape is the free account's): the plan's bonus, a top-up the
+  // summary's Packages doesn't list, and a reward are all extra, by the
+  // groups, not by the codes the Packages happen to list
+  const group = (Kind, total, used) => ({ ...GROUPS_SUMMARY.CreditGroups.find((g) => g.Kind === Kind), CycleTotalCapacity: String(total), CycleUsedCapacity: String(used), CycleRemainCapacity: String(total - used) })
+  const pro = { ...LIVE_SUMMARY, CreditGroups: [group("plan_base", 1000, 89.2), group("plan_bonus", 1000, 0), group("addon", 500, 120), group("benefit", 300, 30)] }
+  expect(_internal.usageOf(pro, "", SITES["workbuddy-ai"]).windows.map((w) => [w.name, w.display, w.limit, !!w.aside]))
+    .toEqual([["Credits", "89.2 / 1000", 1000, true], ["Extra credits", "150 / 1800", 1800, true], ["Total credits", "239.2 / 2800", 2800, false]])
+  // a kind the client doesn't know yet is extra too, never the plan's
+  const odd = { ...pro, CreditGroups: [...pro.CreditGroups, { ...group("addon", 50, 5), Kind: "something_new" }] }
+  expect(_internal.usageOf(odd, "", SITES["workbuddy-ai"]).windows[1].display).toBe("155 / 1850")
+  // without CreditGroups the codes split as the client's panel does: the
+  // plan's bonus (037) is extra, not the plan's
+  expect(_internal.usageOf(LIVE_SUMMARY, "", SITES["workbuddy-ai"]).windows.map((w) => [w.name, w.display, !!w.aside]))
+    .toEqual([["Credits", "89.2 / 1000", true], ["Extra credits", "0 / 1000", true], ["Total credits", "89.2 / 2000", false]])
+  for (const code of ["TCACA_code_028_NtpWi0jzXs", "TCACA_code_037_WxOD3MpI2o", "TCACA_code_009_0XmEQc2xOf", "TCACA_code_036_lupO5WgNdG", "TCACA_code_038_OhvqZtiPKr", "TCACA_code_007_nzdH5h4Nl0"])
+    expect(_internal.planCodes({}, SITES.workbuddy)(code)).toBe(false)
+  // buddyOneVip is a plan's base on both builds
+  expect(_internal.planCodes({}, SITES.workbuddy)("TCACA_code_043_6oIkxT7Z0S")).toBe(true)
+  // and the prepaid balance still comes from the Packages, beside the groups
+  const bag = { ...GROUPS_SUMMARY, Packages: [...GROUPS_SUMMARY.Packages, { PackageCode: "WALLET", CycleRemainCapacity: "42" }] }
+  expect(_internal.usageOf(bag, "", SITES["workbuddy-ai"]).windows.map((w) => w.name)).toEqual(["Credits", "Prepaid credits"])
+})
+
+test("split, the plan's window keeps its cycle and each says what lapses", async () => {
+  // CN_FREE's lists a year on, so the cycle is still to come
+  const on = (d) => ({ ...d, Accounts: d.Accounts.map((p) => ({ ...p, DeductionEndTime: p.DeductionEndTime + Date.UTC(2036, 9, 1) - Date.UTC(2026, 9, 1),
+    CycleStartTime: "2036" + p.CycleStartTime.slice(4), CycleEndTime: "2036" + p.CycleEndTime.slice(4) })) })
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok(CN_FREE_SUMMARY),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 0, Accounts: [] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok(on(CN_FREE)),
+  })
+  const u = await usageOf(WorkBuddyAuthPlugin, { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" })
+  const [credits, extra, total] = u.windows
+  expect(credits.name).toBe("Credits")
+  expect(credits.display).toBe("0 / 500")
+  // the plan base's month, so the pace line is the month's
+  expect(credits.resetsAt).toBe("2036-10-31T15:59:59.000Z")
+  expect(credits.span).toBe(31 * 86400 - 1)
+  expect(extra).toMatchObject({ name: "Extra credits", display: "282 / 2900", aside: true, runsOut: 18.4400035 })
+  expect(extra.resetsAt).toBeUndefined()
+  expect(extra.span).toBeUndefined()
+  // the plan's own credits (the day's slice) lapse at no time of their own
+  expect(credits.runsOutAt).toBeUndefined()
+  // the whole stops the account: it renews with the plan's and carries the
+  // account's soonest lapse, as routing reads no window set aside
+  // (cdredfox on X)
+  expect(total).toMatchObject({ name: "Total credits", display: "282 / 3400", resetsAt: credits.resetsAt, span: credits.span, runsOut: 18.4400035, runsOutAt: extra.runsOutAt })
+  expect(total.aside).toBeUndefined()
+})
+
+// jiabubu on Discord (magpie 0.1.2774, workbuddy 0.2.16, a China-site free
+// account): the card read "Free plan · 0 / 500" and nothing else. WorkBuddy's
+// own usage panel (WorkBuddy 5.5.6, buildCreditGroups) groups the packages
+// of the detail lists, not the summary's, so extra credits only those lists
+// have show there and were nowhere in magpie. The summary below is the plan's
+// base alone (CN_FREE_SUMMARY's 008); the lists' packages are CN_FREE's
+// shapes with a total, not the reporter's bytes (not seen).
+test("extra credits only the detail lists have are a window of their own, set aside (jiabubu on Discord)", async () => {
+  const { SITES } = _internal
+  const year = Date.UTC(2036, 9, 1) - Date.UTC(2026, 9, 1)
+  const on = (p) => ({ ...p, DeductionEndTime: p.DeductionEndTime + year, CycleStartTime: "2036" + p.CycleStartTime.slice(4), CycleEndTime: "2036" + p.CycleEndTime.slice(4) })
+  const base = { ...CN_FREE.Accounts[1], CycleCapacitySizePrecise: "500", CycleCapacityRemainPrecise: "500", SlicePeriodUsageDetails: [{ SlicePeriodCapacitySizePrecise: "500", SlicePeriodCapacityRemainPrecise: "500" }] }
+  const gift = { ...CN_FREE.Accounts[0], CycleCapacitySizePrecise: "300", CycleCapacityRemainPrecise: "280" }
+  const topup = { PackageCode: "TCACA_code_009_0XmEQc2xOf", PackageName: "加量包", CapacityType: 1, CycleCapacitySizePrecise: "1000", CycleCapacityRemainPrecise: "1000",
+    CycleStartTime: "2026-10-02 10:00:00", CycleEndTime: "2027-10-02 09:59:59", DeductionEndTime: Date.parse("2027-10-02T01:59:59Z"), ExpiredTime: "", Status: 0 }
+  const summary = { ...CN_FREE_SUMMARY, Packages: [CN_FREE_SUMMARY.Packages[1]] }
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok(summary),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 1, Accounts: [on(topup)] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: 2, Accounts: [on(gift), on(base)] }),
+  })
+  const u = await usageOf(WorkBuddyAuthPlugin, { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" })
+  expect(u.windows.slice(0, 3).map((w) => [w.name, w.display, !!w.aside]))
+    .toEqual([["Credits", "0 / 500", true], ["Extra credits", "20 / 1300", true], ["Total credits", "20 / 1800", false]])
+  // the soonest to lapse is the activity's, on the window that says them
+  expect(u.windows[1]).toMatchObject({ amount: 20, limit: 1300, runsOut: 280, runsOutAt: new Date(on(gift).DeductionEndTime).toISOString() })
+  // and the window that stops the account says it too, as routing reads
+  // none set aside: an account whose extra credits lapse first is spent
+  // first (Kayphoon on Discord)
+  expect(u.windows[2]).toMatchObject({ runsOut: 280, runsOutAt: u.windows[1].runsOutAt })
+  // the plan's window keeps its cycle, and the whole renews with it
+  expect(u.windows[0].resetsAt).toBe("2036-10-31T15:59:59.000Z")
+  expect(u.windows[2].resetsAt).toBe("2036-10-31T15:59:59.000Z")
+
+  const now = Date.parse("2026-11-03T00:00:00Z")
+  // past its end, a package is not counted, as the panel leaves it out
+  expect(_internal.listedExtra(summary, [gift, topup], SITES.workbuddy, now)).toEqual({ total: 1000, used: 0, runsOutAt: "2027-10-02T01:59:59.000Z", runsOut: 1000 })
+  // one the summary lists is the summary's, never counted twice
+  expect(_internal.listedExtra(CN_FREE_SUMMARY, [on(gift)], SITES.workbuddy, now)).toBeNull()
+  // the plan's base is never extra; nor, on the China build, a gift (006)
+  const giftPack = { ...topup, PackageCode: "TCACA_code_006_DbXS0lrypC" }
+  expect(_internal.listedExtra(summary, [base, giftPack], SITES.workbuddy, now)).toBeNull()
+  // WorkBuddy AI's panel counts gift and the free month among the rewards
+  expect(_internal.listedExtra(GROUPS_SUMMARY, [giftPack, { ...topup, PackageCode: "TCACA_code_008_cfWoLwvjU4" }], SITES["workbuddy-ai"], now)?.total).toBe(2000)
+  // a package with no total adds nothing
+  expect(_internal.listedExtra(summary, [{ ...topup, CycleCapacitySizePrecise: "" }], SITES.workbuddy, now)).toBeNull()
+})
+
+// ferock on Discord (2026-11-05, a China-site account): "额外积分不计算在内，
+// 基础积分用完 magpie 就切换账号了，其实账号还能用额外积分". The card read
+// "500 / 500" on the plan's window alone, and that window stopped the
+// account while extra credits only the detail lists carry were left.
+// After 0.2.22 the extra window stopped it once the plan's were spent, and
+// magpie's Routing page, which says the window that stops an account, read
+// "500 / 500" on accounts with their plan's untouched and the extra
+// credits on those with it spent. The whole of both stops it now, the same
+// on every account, and both kinds are set aside for the card.
+test("plan credits and extra ones from the detail lists: the whole stops the account, spent or not (ferock on Discord)", async () => {
+  const year = Date.UTC(2036, 9, 1) - Date.UTC(2026, 9, 1)
+  const on = (p) => ({ ...p, DeductionEndTime: p.DeductionEndTime + year, CycleStartTime: "2036" + p.CycleStartTime.slice(4), CycleEndTime: "2036" + p.CycleEndTime.slice(4) })
+  const base = { ...CN_FREE.Accounts[1], CycleCapacitySizePrecise: "500", CycleCapacityRemainPrecise: "0", SlicePeriodUsageDetails: [{ SlicePeriodCapacitySizePrecise: "500", SlicePeriodCapacityRemainPrecise: "0" }] }
+  const gift = { ...CN_FREE.Accounts[0], CycleCapacitySizePrecise: "300", CycleCapacityRemainPrecise: "280" }
+  const topup = { PackageCode: "TCACA_code_009_0XmEQc2xOf", PackageName: "加量包", CapacityType: 1, CycleCapacitySizePrecise: "1000", CycleCapacityRemainPrecise: "1000",
+    CycleStartTime: "2026-10-02 10:00:00", CycleEndTime: "2027-10-02 09:59:59", DeductionEndTime: Date.parse("2027-10-02T01:59:59Z"), ExpiredTime: "", Status: 0 }
+  const plan = { ...CN_FREE_SUMMARY.Packages[1], CycleRemainCapacity: "0", CycleUsedCapacity: "500" }
+  const lists = (accounts) => serve({
+    "/billing/meter/get-user-resource-summary": () => ok({ ...CN_FREE_SUMMARY, Packages: [plan] }),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 1, Accounts: [on(topup)] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: accounts.length, Accounts: accounts.map(on) }),
+  })
+  const auth = { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" }
+  lists([gift, base])
+  let u = await usageOf(WorkBuddyAuthPlugin, auth)
+  expect(u.windows.slice(0, 3).map((w) => [w.name, w.display, w.used, !!w.aside]))
+    .toEqual([["Credits", "500 / 500", 100, true], ["Extra credits", "20 / 1300", (100 * 20) / 1300, true], ["Total credits", "520 / 1800", (100 * 520) / 1800, false]])
+  // the window that stops the account says the soonest lapse, as routing
+  // reads none set aside; the plan's keeps its cycle
+  expect(u.windows[2]).toMatchObject({ runsOut: 280, runsOutAt: new Date(on(gift).DeductionEndTime).toISOString(), resetsAt: "2036-10-31T15:59:59.000Z" })
+  expect(u.windows[0].resetsAt).toBe("2036-10-31T15:59:59.000Z")
+  // both spent: the plan's stops it again, at 100%
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok({ ...CN_FREE_SUMMARY, Packages: [plan] }),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 1, Accounts: [on({ ...topup, CycleCapacityRemainPrecise: "0" })] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: 2, Accounts: [on({ ...gift, CycleCapacityRemainPrecise: "0" }), on(base)] }),
+  })
+  u = await usageOf(WorkBuddyAuthPlugin, auth)
+  expect(u.windows.slice(0, 3).map((w) => [w.name, w.used, !!w.aside])).toEqual([["Credits", 100, true], ["Extra credits", 100, true], ["Total credits", 100, false]])
+  // the plan's untouched: the same three, the whole stopping it, so an
+  // account says its credits the same way whichever kind is being spent
+  const fresh = { ...base, CycleCapacityRemainPrecise: "500", SlicePeriodUsageDetails: [{ SlicePeriodCapacitySizePrecise: "500", SlicePeriodCapacityRemainPrecise: "500" }] }
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok({ ...CN_FREE_SUMMARY, Packages: [{ ...plan, CycleRemainCapacity: "500", CycleUsedCapacity: "0" }] }),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 1, Accounts: [on(topup)] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: 2, Accounts: [on(gift), on(fresh)] }),
+  })
+  u = await usageOf(WorkBuddyAuthPlugin, auth)
+  expect(u.windows.slice(0, 3).map((w) => [w.name, w.display, !!w.aside])).toEqual([["Credits", "0 / 500", true], ["Extra credits", "20 / 1300", true], ["Total credits", "20 / 1800", false]])
+})
+
+// yegetables (#1731, 2026-11-30 00:09 UTC+8, a China-site free account,
+// workbuddy 0.2.47): "Credits" 500 / 500 renewing 2026-11-30T15:59:59Z,
+// "Extra credits" 862.17 / 3000, the soonest 37.83 ending
+// 2026-12-08T16:00:01Z, and "Total credits" 1362.17 / 3500 renewing with
+// the plan's. magpie's Use before expiry spread the whole 61% left over the
+// 25 hours to that reset and sent the account first all day, though none
+// of the extra credits ends there. The Total says how many outlast it.
+// The windows are the reporter's; the packages behind them weren't shown,
+// so the extra credits left are split here into the 37.83 and 2,100 more
+// ending later, and the dates moved ten years on for Date.now().
+test("the extra credits that outlast the plan's reset are said on the whole (yegetables, #1731)", async () => {
+  const on = (iso) => iso.replace(/^2026/, "2036")
+  const plan = { ...CN_FREE.Accounts[1], CycleCapacityRemainPrecise: "0", CycleStartTime: "2036-11-01 00:00:00", CycleEndTime: "2036-11-30 23:59:59" }
+  const gift = (left, end) => ({ ...CN_FREE.Accounts[0], CycleCapacityRemainPrecise: String(left), CycleStartTime: "2036-11-08 10:00:00", CycleEndTime: "2037-01-01 00:00:00",
+    DeductionEndTime: Date.parse(on(end)) })
+  const summary = { ...CN_FREE_SUMMARY, Packages: [
+    { ...CN_FREE_SUMMARY.Packages[0], CycleTotalCapacity: "3000", CycleRemainCapacity: "2137.83", CycleUsedCapacity: "862.17" },
+    { ...CN_FREE_SUMMARY.Packages[1], CycleRemainCapacity: "0", CycleUsedCapacity: "500" },
+  ] }
+  const lists = (gifts) => serve({
+    "/billing/meter/get-user-resource-summary": () => ok(summary),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 0, Accounts: [] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: gifts.length + 1, Accounts: [...gifts, plan] }),
+  })
+  const auth = { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" }
+  lists([gift(37.83, "2026-12-08T16:00:01Z"), gift(2100, "2026-12-28T16:00:01Z")])
+  let [credits, extra, total] = (await usageOf(WorkBuddyAuthPlugin, auth)).windows
+  expect([credits.display, extra.display, total.display]).toEqual(["500 / 500", "862.17 / 3000", "1362.17 / 3500"])
+  expect(credits.resetsAt).toBe(on("2026-11-30T15:59:59.000Z"))
+  expect(total).toMatchObject({ resetsAt: credits.resetsAt, runsOut: 37.83, runsOutAt: on("2026-12-08T16:00:01.000Z") })
+  // all 2,137.83 left are extra credits that end after the reset
+  expect(total.outlasts).toBeCloseTo(2137.83, 6)
+  // and only the whole says it: the two set aside are as before
+  expect(credits.outlasts).toBeUndefined()
+  expect(extra.outlasts).toBeUndefined()
+
+  // 50 of them end the day before the reset: those are lost by then
+  lists([gift(50, "2026-11-29T16:00:00Z"), gift(37.83, "2026-12-08T16:00:01Z"), gift(2050, "2026-12-28T16:00:01Z")])
+  ;[, , total] = (await usageOf(WorkBuddyAuthPlugin, auth)).windows
+  expect(total).toMatchObject({ runsOut: 50, runsOutAt: on("2026-11-29T16:00:00.000Z") })
+  expect(total.outlasts).toBeCloseTo(2087.83, 6)
+  // lists showing more than the summary has left say no more than it
+  lists([gift(37.83, "2026-12-08T16:00:01Z"), gift(5000, "2026-12-28T16:00:01Z")])
+  ;[, , total] = (await usageOf(WorkBuddyAuthPlugin, auth)).windows
+  expect(total.outlasts).toBeCloseTo(2137.83, 6)
+  // none ending after the reset, or no reset known: none is said, and
+  // magpie takes all that is left as lost at the reset, as before
+  lists([gift(2137.83, "2026-11-29T16:00:00Z")])
+  ;[, , total] = (await usageOf(WorkBuddyAuthPlugin, auth)).windows
+  expect(total.outlasts).toBeUndefined()
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok(summary),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 0, Accounts: [] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: 1, Accounts: [gift(2137.83, "2026-12-28T16:00:01Z")] }),
+  })
+  ;[, , total] = (await usageOf(WorkBuddyAuthPlugin, auth)).windows
+  expect(total.resetsAt).toBeUndefined()
+  expect(total.outlasts).toBeUndefined()
+
+  // the plan's credits only in the summary, the extra ones only in the
+  // lists (listedExtra, ferock's shape): the same
+  const top = { PackageCode: "TCACA_code_009_0XmEQc2xOf", PackageName: "加量包", CapacityType: 1, CycleCapacitySizePrecise: "1000", CycleCapacityRemainPrecise: "900",
+    CycleStartTime: "2036-10-02 10:00:00", CycleEndTime: "2037-10-02 09:59:59", DeductionEndTime: Date.parse("2037-10-02T01:59:59Z"), ExpiredTime: "", Status: 0 }
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok({ ...summary, Packages: [summary.Packages[1]] }),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 1, Accounts: [top] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: 1, Accounts: [plan] }),
+  })
+  ;[credits, extra, total] = (await usageOf(WorkBuddyAuthPlugin, auth)).windows
+  expect([credits.display, extra.display, total.display]).toEqual(["500 / 500", "100 / 1000", "600 / 1500"])
+  expect(total.resetsAt).toBe(credits.resetsAt)
+  expect(total.outlasts).toBe(900)
+
+  // outlastsOf: a package whose end can't be read is taken as lost
+  const by = Date.parse("2036-11-30T15:59:59Z")
+  expect(_internal.outlastsOf(summary, [gift(10, "2026-12-08T16:00:01Z"), { ...gift(20, "2026-12-08T16:00:01Z"), DeductionEndTime: 0, CycleEndTime: "", ExpiredTime: "" }], by)).toBe(10)
+  expect(_internal.outlastsOf(summary, [gift(10, "2026-12-08T16:00:01Z")], NaN)).toBe(0)
+})
+
+test("a summary that already splits the credits, or lists with no extra ones, keep the card as it was", async () => {
+  const empty = () => ok({ TotalCount: 0, Accounts: [] })
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok(GROUPS_SUMMARY),
+    "/billing/meter/get-user-resource-paid-packages": empty,
+    "/billing/meter/get-user-resource-free-packages": empty,
+  })
+  const u = await usageOf(WorkBuddyAIAuthPlugin, { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" })
+  expect(u.windows.map((w) => [w.name, w.display])).toEqual([["Credits", "0.19 / 100"]])
 })
 
 // magpie #1904 (CnsMaple): an enterprise account's resource summary has no
@@ -536,4 +854,219 @@ test("a model list that can't be read leaves the credits counting every model", 
   const w = (await usageOf(WorkBuddyAuthPlugin, auth)).windows[0]
   expect(w.used).toBe(100)
   expect(w.notModels).toBeUndefined()
+})
+
+// #299: the free model's window, read from magpie's usage ledger, reaches
+// the WorkBuddy AI card beside Credits. Both builds carry it now: the China
+// build refused at about 2e8 on 2026-11-02, and its card counts its own
+// ledger rows against 2e8 — one phone number signed in to
+// both must see its spending twice apart, not summed (see freeWindowOf)
+test("a WorkBuddy AI card carries the free model's window from the ledger", async () => {
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const ledger = join(dir, "usage.jsonl")
+  const t = new Date(Date.now() - 3600_000).toISOString()
+  writeFileSync(
+    ledger,
+    [
+      JSON.stringify({ provider: "workbuddy-ai", providerAccount: "me@example.com", model: "deepseek-v4.1-flash", t, status: 200, in: 30_000_000, cache_read: 0, out: 0 }),
+      JSON.stringify({ provider: "workbuddy", providerAccount: "me@example.com", model: "deepseek-v4.1-flash", t, status: 200, in: 90_000_000, cache_read: 0, out: 0 }),
+    ].join("\n") + "\n",
+  )
+  try {
+    serve({ "/billing/meter/get-user-resource-summary": () =>
+      ok({ IsPaidUser: false, Packages: [{ CycleTotalCapacity: "160", CycleUsedCapacity: "0" }] }) })
+    const auth = { type: "oauth", access: "ai-access", expires: later(), uid: "ai3", accountId: "me@example.com", domain: "www.codebuddy.ai" }
+    const out = await usageOf(WorkBuddyAIAuthPlugin, auth)
+    // the card names its model and says its cap is an estimate, as the
+    // China build's does: not "Free model tokens" (plugins#1567)
+    expect(out.windows.map((w) => w.name)).toEqual(["Credits", "deepseek-v4.1-flash tokens (est.)"])
+    // the ledger's sum is set aside: shown, never the allowance (plugins#641)
+    expect(out.windows[1]).toMatchObject({ amount: 30_000_000, limit: 1e8, unit: "", aside: true })
+    serve({ "/billing/meter/get-user-resource-summary": () =>
+      ok({ IsPaidUser: false, Packages: [{ CycleTotalCapacity: "500", CycleUsedCapacity: "0" }] }) })
+    const cn = await usageOf(WorkBuddyAuthPlugin, { ...auth, domain: "" })
+    // the China build's sum is no card: only WorkBuddy's refusal is one
+    // (CN_WINDOWS, Dazzle_sys on X)
+    expect(cn.windows.map((w) => w.name)).toEqual(["Credits"])
+  } finally {
+    rmSync(ledger, { force: true })
+  }
+})
+
+// Dazzle_sys on X (2026-11-30): a China account with every credit spent
+// read "deepseek-v4.1-flash token（估算）" with 40% left beside it, for a
+// model the China build charges credits for. The China card is WorkBuddy's
+// refusal alone: none from the ledger's sum, the refusal's while in force.
+test("a China account's card has no token estimate, only WorkBuddy's refusal (Dazzle_sys on X)", async () => {
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const ledger = join(dir, "usage.jsonl")
+  const t = new Date(Date.now() - 3600_000).toISOString()
+  const spent = JSON.stringify({ provider: "workbuddy", providerAccount: "me@example.com", model: "deepseek-v4.1-flash", t, status: 200, in: 1_200_000, cache_read: 117_000_000, out: 771_664 })
+  // the reset two hours ahead, as the China build says it (UTC+8)
+  const reset = new Date(Date.now() + 2 * 3600_000 + 8 * 3600_000).toISOString().slice(0, 19).replace("T", " ")
+  const denied = JSON.stringify({ provider: "workbuddy", providerAccount: "me@example.com", model: "deepseek-v4.1-flash", t: new Date(Date.now() - 60_000).toISOString(), status: 429,
+    err: `WorkBuddy: 您的使用量已超出频率限制，将在 ${reset} UTC+8 重置，您也可以切换其他模型继续使用。` })
+  const auth = { type: "oauth", access: "cn-access", expires: later(), uid: "cn7", accountId: "me@example.com", domain: "" }
+  try {
+    writeFileSync(ledger, spent + "\n")
+    serve({ "/billing/meter/get-user-resource-summary": () =>
+      ok({ IsPaidUser: false, Packages: [{ CycleTotalCapacity: "1000", CycleUsedCapacity: "1000" }] }) })
+    const out = await usageOf(WorkBuddyAuthPlugin, auth)
+    expect(out.windows.map((w) => w.name)).toEqual(["Credits"])
+    expect(out.windows[0]).toMatchObject({ used: 100, amount: 1000, limit: 1000 })
+    writeFileSync(ledger, spent + "\n" + denied + "\n")
+    const refused = await usageOf(WorkBuddyAuthPlugin, { ...auth, uid: "cn8" })
+    expect(refused.windows.map((w) => w.name)).toEqual(["Credits", "deepseek-v4.1-flash tokens"])
+    expect(refused.windows[1]).toMatchObject({ used: 100, refused: true, display: "" })
+    expect(refused.windows[1].amount).toBeUndefined()
+  } finally {
+    rmSync(ledger, { force: true })
+  }
+})
+
+// plugins#1567: the deepseek window is WorkBuddy AI's while deepseek is
+// free there. Once the account's list prices it, or lists it no longer,
+// the estimate is retired and no other model inherits its count or cap.
+// The list is the one the poll already reads for the credits' free models
+// (spareFree): no second config request.
+test("WorkBuddy AI's deepseek window goes once its list no longer has deepseek free", async () => {
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const ledger = join(dir, "usage.jsonl")
+  const t = new Date(Date.now() - 3600_000).toISOString()
+  writeFileSync(ledger, JSON.stringify({ provider: "workbuddy-ai", providerAccount: "me@example.com", model: "deepseek-v4.1-flash", t, status: 200, in: 30_000_000, cache_read: 0, out: 0 }) + "\n")
+  const summary = () => ok({ IsPaidUser: false, Packages: [{ CycleTotalCapacity: "160", CycleUsedCapacity: "0" }] })
+  const config = (models) => () => ok({ agents: [{ name: "cli", models: models.map((m) => m.id) }], models })
+  const auth = { type: "oauth", access: "ai-access", expires: later(), uid: "ai4", accountId: "me@example.com", domain: "www.codebuddy.ai" }
+  try {
+    for (const [models, want] of [
+      [[{ id: "deepseek-v4.1-flash", credits: "x0.00" }, { id: "hy4free", credits: "x0.00" }], ["Credits", "deepseek-v4.1-flash tokens (est.)"]],
+      [[{ id: "deepseek-v4.1-flash", credits: "x0.03" }, { id: "hy4free", credits: "x0.00" }], ["Credits"]],
+      [[{ id: "hy4free", credits: "x0.00" }], ["Credits"]],
+    ]) {
+      const calls = serve({ "/v3/config": config(models), "/billing/meter/get-user-resource-summary": summary })
+      const out = await usageOf(WorkBuddyAIAuthPlugin, auth)
+      expect(out.windows.map((w) => w.name)).toEqual(want)
+      expect(calls.filter((c) => c.url.pathname === "/v3/config").length).toBe(1)
+    }
+    // a list that can't be read: shown, named for its model
+    serve({ "/billing/meter/get-user-resource-summary": summary })
+    const out = await usageOf(WorkBuddyAIAuthPlugin, auth)
+    expect(out.windows.map((w) => w.name)).toEqual(["Credits", "deepseek-v4.1-flash tokens (est.)"])
+  } finally {
+    rmSync(ledger, { force: true })
+  }
+})
+
+test("aiWindowApplies reads only the window's own model", () => {
+  const { aiWindowApplies } = _internal
+  expect(aiWindowApplies(null)).toBe(true)
+  expect(aiWindowApplies([{ id: "deepseek-v4.1-flash", free: true }])).toBe(true)
+  // a price it couldn't read is no sign the promotion ended
+  expect(aiWindowApplies([{ id: "deepseek-v4.1-flash" }])).toBe(true)
+  expect(aiWindowApplies([{ id: "deepseek-v4.1-flash", free: false, rate: 0.03 }])).toBe(false)
+  // the paid -sg id, or a similar prefix, is not the free model
+  expect(aiWindowApplies([{ id: "deepseek-v4.1-flash-sg", free: true }])).toBe(false)
+  expect(aiWindowApplies([{ id: "deepseek-v4.1-flash-x", free: true }])).toBe(false)
+  expect(aiWindowApplies([])).toBe(false)
+})
+
+// cdredfox on X (2026-11-11): the Credits card said only the plan's end,
+// while each daily check-in reward ends on its own day. A reward the
+// summary doesn't list, beside extra credits it does, was in no window
+// and in no expiry. Shapes as the 2026-10-26 China-site free account's
+// (CN_FREE: 赠送积分, code 007, one month after the day it was given).
+test("check-in rewards the summary doesn't list still say when they lapse (cdredfox on X)", async () => {
+  const { SITES } = _internal
+  const year = Date.UTC(2036, 9, 1) - Date.UTC(2026, 9, 1)
+  const on = (p) => ({ ...p, DeductionEndTime: p.DeductionEndTime + year, CycleStartTime: "2036" + p.CycleStartTime.slice(4), CycleEndTime: "2036" + p.CycleEndTime.slice(4) })
+  const grant = (day, left) => ({ PackageCode: "TCACA_code_007_nzdH5h4Nl0", PackageName: "赠送积分", CapacityType: 1, CycleCapacitySizePrecise: "100", CycleCapacityRemainPrecise: left,
+    CycleStartTime: `2036-09-${day} 01:34:43`, CycleEndTime: `2036-10-${day} 01:34:42`, DeductionEndTime: Date.parse(`2036-10-${day}T01:34:42+08:00`), ExpiredTime: "", Status: 0 })
+  // the summary lists the plan and a bonus; the detail's rewards are in neither
+  const sum = LIVE_SUMMARY
+  const paid = on(LIVE_PAID.Accounts[0]), bonus = on(LIVE_FREE.Accounts[0])
+  const early = grant("05", "40"), later_ = grant("20", "100")
+  const now = Date.parse("2036-09-25T00:00:00Z")
+  // one soonest, whatever order the lists come in
+  expect(_internal.runsOutOf(sum, [paid, bonus, later_, early], now, (c) => !_internal.planCodes(sum, SITES.workbuddy)(c), SITES.workbuddy))
+    .toEqual({ runsOutAt: "2036-10-04T17:34:42.000Z", runsOut: 40 })
+  // without the site, as before: only what the summary lists
+  expect(_internal.runsOutOf(sum, [paid, bonus, later_, early], now)).toEqual({ runsOutAt: new Date(bonus.DeductionEndTime).toISOString(), runsOut: 1910.8000000299999 })
+  // a spent reward, or one past its end, is not what lapses
+  expect(_internal.runsOutOf(sum, [paid, bonus, grant("05", "0")], now, () => true, SITES.workbuddy)?.runsOut).toBe(1910.8000000299999)
+
+  serve({
+    "/billing/meter/get-user-resource-summary": () => ok(sum),
+    "/billing/meter/get-user-resource-paid-packages": () => ok({ TotalCount: 1, Accounts: [paid] }),
+    "/billing/meter/get-user-resource-free-packages": () => ok({ TotalCount: 3, Accounts: [bonus, later_, early] }),
+  })
+  const u = await usageOf(WorkBuddyAuthPlugin, { type: "oauth", access: "a", refresh: "r", expires: later(), uid: "u" })
+  const total = u.windows.find((w) => w.name === "Total credits")
+  const extra = u.windows.find((w) => w.name === "Extra credits")
+  const lapse = new Date(early.DeductionEndTime).toISOString()
+  expect(Date.parse(lapse)).toBeLessThan(bonus.DeductionEndTime)
+  expect(extra.runsOut).toBe(40)
+  expect(extra.runsOutAt).toBe(lapse)
+  expect(total.runsOut).toBe(40)
+  expect(total.runsOutAt).toBe(lapse)
+})
+
+// plugins#1806 (zane668): the China build's switch, off unless the user
+// turns it on. Off, the card is 0.2.49's to the byte; on, the
+// deepseek-v4.1-flash window is a routed card from the ledger's sum against
+// the measured 2e8, and unknown when the ledger can't be read.
+test("the China switch: off is 0.2.49's card, on is the ledger's count, routed (plugins#1806)", async () => {
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const ledger = join(dir, "usage.jsonl")
+  const first = new Date(Date.now() - 5 * 3600_000)
+  const row = (t, n) => JSON.stringify({ provider: "workbuddy", providerAccount: "me@example.com", model: "deepseek-v4.1-flash", t: t.toISOString(), status: 200, in: n / 4, cache_read: n / 2, out: n / 4 })
+  const summary = () => ok({ IsPaidUser: false, Packages: [{ CycleTotalCapacity: "1000", CycleUsedCapacity: "100" }] })
+  const auth = { type: "oauth", access: "cn-access", expires: later(), uid: "cn1806", accountId: "me@example.com", domain: "" }
+  const asked = []
+  const magpie = (on) => ({ option: (id, key) => (asked.push([id, key]), key === "cn_flash_estimate" ? on : false) })
+  const withSwitch = async (on) => (await WorkBuddyAuthPlugin({ client: {}, magpie: magpie(on) })).auth.usage(async () => auth)
+  try {
+    writeFileSync(ledger, row(first, 100_000_000) + "\n" + row(new Date(Date.now() - 3600_000), 50_000_000) + "\n")
+    serve({ "/billing/meter/get-user-resource-summary": summary })
+    const none = await usageOf(WorkBuddyAuthPlugin, auth)
+    const off = await withSwitch(false)
+    expect(off).toEqual(none)
+    expect(off.windows.map((w) => w.name)).toEqual(["Credits"])
+    expect(asked).toContainEqual(["workbuddy", "cn_flash_estimate"])
+
+    const on = await withSwitch(true)
+    expect(on.windows.map((w) => w.name)).toEqual(["Credits", "deepseek-v4.1-flash tokens (est.)"])
+    const w = on.windows[1]
+    expect(w).toMatchObject({ used: 75, amount: 150_000_000, limit: 2e8, display: "150.0M / ~200M", models: ["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"] })
+    // the window starts at its first request and lasts 24h
+    expect(w.resetsAt).toBe(new Date(first.getTime() + 86400_000).toISOString())
+    expect(w.aside).toBeUndefined()
+
+    // a ledger that can't be read is unknown with the switch on, not 0
+    rmSync(ledger, { force: true })
+    const unread = await withSwitch(true)
+    expect(unread.windows[1]).toEqual({ name: "deepseek-v4.1-flash tokens (est.)", display: "?", models: ["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"], aside: true })
+    // and with it off, as before: no card
+    expect((await withSwitch(false)).windows.map((w) => w.name)).toEqual(["Credits"])
+  } finally {
+    rmSync(ledger, { force: true })
+  }
+})
+
+test("only the China build declares the deepseek switch, off by default", async () => {
+  const cn = (await WorkBuddyAuthPlugin({ client: {} })).auth.options
+  const ai = (await WorkBuddyAIAuthPlugin({ client: {} })).auth.options
+  const o = cn.find((x) => x.key === "cn_flash_estimate")
+  expect(o).toBeDefined()
+  expect(o.default).toBeUndefined()
+  expect(o.label.length).toBeLessThanOrEqual(60)
+  // it says whom it is for: accounts used through this magpie alone
+  expect(o.description).toContain("only through this magpie")
+  expect(o.descriptions.zh).toContain("仅通过本机 magpie")
+  for (const d of [o.description, ...Object.values(o.descriptions)]) expect(d.length).toBeLessThanOrEqual(300)
+  for (const l of Object.values(o.labels)) expect(l.length).toBeLessThanOrEqual(60)
+  expect(ai.some((x) => x.key === "cn_flash_estimate")).toBe(false)
 })

@@ -165,21 +165,65 @@ draws its own outline and fills in, a publish pops its Layer badge
 easing; with reduced motion preferred, the page simply shows the
 finished picture, every icon fully drawn.
 
-A magpie page cannot read plugin-private data: its sandbox forbids
-fetch, and the bridge's reads are a fixed host list (`usage:summary`,
-`providers:list`) with no entry a plugin can serve its own data
-through. So the page animates the sample bundled with it —
-`page/trajectory.js`, a labeled recording from the benchmark scenario
-(one project, six agents, three checkpoints each), a package asset
-that nothing rewrites at runtime. The trajectory itself is computed
-on demand from the store's records whenever it is asked for
-(`backend.trajectory()`; `tools/gen-trajectory.mjs` uses it to make
-the sample). No recording file is maintained per tool call: an
+A magpie page cannot fetch, and the bridge's reads are a fixed host
+list (`usage:summary`, `providers:list`) with no entry a plugin can
+serve its own data through — but magpie lets a page navigate its
+frame elsewhere, and pulls a plugin's host part up the moment its
+page is requested, waiting up to 7 seconds for it (pageHost /
+plugin.Warm). So the page's live channel is the host's own
+localhost-only service (`page-service.mjs`), the way page-chat
+serves its chat page:
+
+- **The installed page only jumps.** `page/index.html` does one
+  thing: it reads the port from the plugin's options
+  (`pagePort`, default 43717) and `location.replace`s its frame to
+  `http://127.0.0.1:<port>/`, or, when magpie forwards the service
+  on its own address (`magpie.page.service`; a browser on another
+  computer, magpie in Docker), to that forward. The install's folder is never
+  renamed, linked, or written into. The service starts when the
+  host loads, store or no store; a user with no store gets the
+  page's empty state and nothing written anywhere.
+- **The service returns the page with its data inside.** Each
+  request rebuilds `backend.trajectory()` on demand and answers one
+  route, GET /, as HTML: the trajectory UI with the recording
+  embedded as `<script type="application/json" id="data">`, which
+  the page reads from the DOM — never by fetch. The page reloads
+  itself every few seconds, keeping its view across each reload (the
+  project, the scroll, and the replay position ride in
+  `location.hash`), so the picture stays live. With no store, or a
+  store with no recorded checkpoints yet, the page shows its empty
+  state and keeps reloading, so the first provision appears on its
+  own.
+- **The service recovers after a host handover.** A retired plugin
+  host may still hold the page port while finishing a request. The
+  replacement retries a failed bind automatically, starting after
+  one second and backing off to at most 30 seconds. A closed listener
+  is retried too; concurrent tool calls share one startup attempt.
+  Retries write nothing and do not keep an otherwise finished host
+  alive.
+  An already refused frame may need a reload after the listener
+  recovers; neither the gateway nor an agent task needs restarting.
+- **The service is closed to other sites.** It emits no CORS
+  headers and refuses any request carrying an Origin (a sandboxed
+  iframe's fetch sends `Origin: null`); it serves no `.js` data
+  file another site could `<script src>` — only `text/html` with
+  `X-Content-Type-Options: nosniff`; and it checks Host, answering
+  only `127.0.0.1:<port>` and `localhost:<port>`, so a
+  DNS-rebinding name is refused. Another site can at most frame
+  the page; it cannot read it.
+- **An Agent activity table** under the replay lists every recorded
+  tool call — the calling agent, the tool, the project, the branch and
+  the time, newest last. With no recorded calls the table gives way
+  to an empty note; all four locales carry the strings.
+
+`backend.trajectory()` itself is computed on demand from the store's
+records whenever it is asked for (`tools/gen-trajectory.mjs` uses it
+to make the sample). No recording file is maintained in the store: an
 earlier version refreshed one in the store after every call, which
 cost a branch-chain walk per call — growing with the project's
-history — for a file the page cannot read, so the refresh was
-removed in 0.7.1. The page declares no `magpie.read` permissions,
-and its test asserts it asks for none.
+history — for a file the page cannot read, so the refresh was removed
+in 0.7.1. The page declares no `magpie.read` permissions, and its
+test asserts it asks for none.
 
 ## Develop
 
@@ -194,6 +238,74 @@ node tools/gen-trajectory.mjs   # regenerate the page's bundled sample trajector
 
 Zero runtime dependencies; the arguments are JSON Schema, like the other
 tools packages. MIT.
+
+## Changes in 0.10.3
+
+The page now opens in a browser on another computer (`magpie web`,
+magpie in Docker). It used to send its frame to `127.0.0.1:43717`,
+which there is the viewing computer, so the frame said "refused to
+connect" (#1228). The package now declares `magpie.page.service`
+(port 43717, moved by `pagePort`), and the page goes to the forward
+magpie gives it on its own address. The service still listens on
+127.0.0.1 only, and its Host and Origin checks are unchanged: the
+forward sends the service's own Host and no Origin. With an older
+magpie that gives no forward, the page jumps to 127.0.0.1 as before.
+
+## Changes in 0.10.2
+
+The page no longer hangs on "Connecting to the local trajectory
+service…" before the first project. Up to 0.10.1 the service started
+only once a store existed, so the page's jump to it was refused; a
+WebKit frame (magpie on macOS and Linux) keeps the old document when
+its jump is refused, so the page said Connecting for good. The service
+now starts when the host loads. With no store it serves the page's
+empty state without building the backend, so nothing is written under
+~ until a tool call makes the first project, and the empty page
+reloads itself every 5 seconds until that project appears.
+
+## Changes in 0.10.1
+
+The page service now survives Magpie replacing its plugin host. A
+retired host can keep port 43717 until its in-flight request finishes;
+the replacement now retries a failed bind with bounded backoff instead
+of remembering a server that never listened. Once the port is free,
+the page recovers without another tool call or a gateway restart. A
+closed listener is restarted too, and concurrent calls share one
+startup check. Retries only begin after a project exists, so an empty
+store still writes nothing and starts no polling.
+
+## Changes in 0.10.0
+
+The page's live channel comes back, out of the plugin's own folder. The
+0.9.0 review was right that nothing may write into the installed
+package's folder — an update replaces that folder, two hosts with one
+install race on the same file, and an install can be read-only — but its
+conclusion, a page that only ever shows the bundled sample, threw away
+the real trajectory every desktop had been watching. This version
+answers both sides at once, the way page-chat serves its page:
+
+- **The host serves the page itself.** The installed `page/` is
+  never renamed, linked, or written into: `page/index.html` only
+  navigates its frame to a localhost-only service the host starts
+  (`page-service.mjs`, port `pagePort`, default 43717), which
+  returns the trajectory UI with the live recording embedded in
+  the HTML. The page reloads itself every few seconds, so the
+  picture stays live without any file channel.
+- **The page gains an Agent activity table** — every recorded tool
+  call, with the calling agent, the tool, the project, the branch and
+  the time — so each round's work is visible per agent, not only as
+  commits on a graph.
+- **The service starts only once a store exists** (two read-only
+  gates: a projects folder that holds entries, and a non-empty
+  answer from the backend that will serve the calls), so an upgrade
+  shows the user's real work on the first open, and a user with no
+  store gets no service and nothing written anywhere.
+- `startPageService` lives in `page-service.mjs`, not the entry
+  module: the plugin host takes every function the entry exports for
+  an OpenCode plugin factory and calls it at load, so the entry
+  exports `LayerfsTools` alone (the standalone repo shipped 0.10.0
+  with the helper in the entry and the whole plugin failed to load
+  — this is that lesson, applied here from the start).
 
 ## Changes in 0.9.0
 

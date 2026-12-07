@@ -6,6 +6,8 @@ import {createHash} from 'node:crypto';
 const ID = 'kimi-work';
 const BASE = 'https://agent-gw.kimi.com/coding/v1';
 const MEMBER = 'https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/';
+const REFRESH = 'https://auth.kimi.com/api/account.gateway.v1.AuthService/RefreshToken';
+const REFRESH_LEAD = 60000;
 // Kimi's desktop builds its Work model menu from this call, not from
 // agent-gw's /models: models plus moreModels, each with the id Work's
 // gateway takes (requestParams.modelId). An account's tier models, K3.1 Pro
@@ -26,9 +28,31 @@ const UA = 'kimi-code-cli/' + KIMI_CODE_VERSION;
 // the desktop asks with its own (k3d1-agent, K3.1 Pro, first), so through
 // 0.1.8 K3.1 Pro was never listed (tests/fixtures/work-config.*.json).
 const DESKTOP_VERSION = '3.2.20';
+// Work's "High" output speed is no model of its own: the menu lists it among
+// a model's speedOptions, and the desktop asks for it with this header (Kimi
+// 3.2.24, out/renderer/assets/common-DLYgMFK1.js, modelSpeedHeaderValue).
+const SPEED_HEADER = 'X-Kimi-Model-Speed';
+// How a model says it has that speed: magpie offers its Fast switch on a model
+// served at priority, and sends such a request with that service_tier.
+const FAST_ROW = {serviceTiers:['priority']};
+// The same speed as a model to tick and pick by itself: k3d1-agent-fast, which
+// Kimi hears as k3d1-agent with the header.
+const FAST_SUFFIX = '-fast';
 function webHeaders(platform=process.platform) {
   return {'User-Agent':UA,'x-msh-platform':platform==='darwin'?'mac':platform==='win32'?'windows':'web',
     'x-msh-version':DESKTOP_VERSION,'R-Timezone':Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'};
+}
+// AuthService is a desktop Connect client, not the Work/Code gateway. These
+// public client fields come from an observed Kimi 3.2.17 RefreshToken call.
+// Connect's JSON representation is also used by that SDK (KIMI_CAPTURE mode).
+// Browser-owned device/session IDs and ShieldData are deliberately not copied.
+const AUTH_VERSION='3.2.17';
+function refreshHeaders(platform=process.platform) {
+  const system=platform==='darwin'?'Macintosh; Intel Mac OS X 10_15_7'
+    :platform==='win32'?'Windows NT 10.0; Win64; x64':'X11; Linux x86_64';
+  return {...webHeaders(platform),'x-msh-version':AUTH_VERSION,
+    'User-Agent':`Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) kimi-desktop/${AUTH_VERSION} Chrome/150.0.7871.250 Electron/43.7.3 Safari/537.36`,
+    'X-Language':Intl.DateTimeFormat().resolvedOptions().locale||'en-US'};
 }
 const ascii = (v, fallback = 'unknown') => String(v ?? '').replace(/[^\x20-\x7e]/g, '').trim() || fallback;
 function deviceModel() {
@@ -42,7 +66,9 @@ function workHeaders(deviceId) {
     'X-Msh-Device-Model':ascii(deviceModel()),'X-Msh-Device-Name':ascii(os.hostname()),'X-Msh-Os-Version':ascii(os.release()),
     'X-Msh-Platform':'kimi-code-cli','X-Msh-Version':KIMI_CODE_VERSION,'X-Msh-Daimon-Version':DAIMON_VERSION};
 }
-const expired = () => Object.assign(Error('请先在本机 Kimi 桌面版登录 Work，再重新连接 Kimi Work 供应商。'), {signIn:'expired',code:'kimi_work_login_expired'});
+// The host's quota RPC preserves message alone; this marker selects its
+// localized signed-out card and the account's reconnect action.
+const expired = () => Object.assign(Error('Kimi Work sign-in has expired. Sign in to Kimi desktop Work if needed, then reconnect Kimi Work (magpie plugin login kimi-work).'), {signIn:'expired',code:'kimi_work_login_expired'});
 // Kimi's daimon-share itself is gone (moved, deleted, a drive not mounted):
 // the sign-in in it isn't known to have lapsed, so the account is not marked
 // signed out ("kept"), and the message names the folder (#444). Kimi makes
@@ -58,7 +84,18 @@ const notHere = (revoked=false) => Object.assign(Error(revoked
   : '这个 Kimi Work 账号已不是 Kimi 桌面版当前登录的账号，本机也没有它的 Work 密钥。请在 Kimi 桌面版切换到这个账号进入一次 Work，之后切回别的账号它也能继续用。'),
   {signIn:'expired',code:'kimi_work_account_not_here'});
 const unavailable = error => Object.assign(Error('Kimi Work 连接失败：' + (error?.cause?.code || error?.message || '未知网络错误'), {cause:error}), {code:'kimi_work_connection_failed'});
+// spentQuota is a 403 body saying the account's allowance is used up, not
+// that the token or the model is refused (#465).
+const spentQuota = text => /resource_exhausted|usage limit|billing cycle|insufficient balance|quota/i.test(String(text??''));
 const percent = x => typeof x === 'number' && Number.isFinite(x) ? Math.max(0,Math.min(100,x*100)) : undefined;
+
+function tokenClaims(token) {
+  try {
+    const claims=JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    return claims && typeof claims==='object' ? claims : {};
+  } catch {return {};}
+}
+const expiry = token => Number(tokenClaims(token).exp) * 1000 || 0;
 
 // Kimi Work validates tools against Moonshot's "moonshot flavored json
 // schema" and refuses the whole request, 400 "tools.function.parameters is
@@ -222,6 +259,60 @@ function moonshotTools(body) {
   return changed?JSON.stringify(doc):body;
 }
 
+// The ids an account can ask for fast, each with the id Kimi knows it by: the
+// models it has that speed on, and the rows the plugin listed for them.
+function fastIds(rows) {
+  const out=new Map();
+  for(const [id,row] of Object.entries(rows)) {
+    if(row.serviceTiers?.includes('priority'))out.set(id,id);
+    if(row.fastOf)out.set(id,row.fastOf);
+  }
+  return out;
+}
+
+const asksFast=body=>typeof body==='string'&&(body.includes('"service_tier"')||body.includes(FAST_SUFFIX+'"'));
+
+// A model the account has fast on, asked with a service_tier of priority or
+// fast (magpie's Fast, an agent's own), or by the row the plugin listed for it,
+// is asked of Kimi by header, and the body says neither. Any other request goes
+// as is: Kimi takes the header on a model without that speed, and doesn't go
+// faster for it.
+function fastSpeed(body,offered) {
+  if(!asksFast(body))return {body,fast:false};
+  let doc;
+  try{doc=JSON.parse(body);}catch{return {body,fast:false};}
+  const id=isObj(doc)?offered.get(doc.model):undefined;
+  if(!id)return {body,fast:false};
+  const named=id!==doc.model;
+  const tier=doc.service_tier==='priority'||doc.service_tier==='fast';
+  if(!named&&!tier)return {body,fast:false};
+  if(tier)delete doc.service_tier;
+  doc.model=id;
+  return {body:JSON.stringify(doc),fast:true};
+}
+
+// Schema conversion reads the body before fetch; cancellation must cover that
+// read too, including a producer that never sends another chunk.
+async function bodyText(body,signal) {
+  const reader=new Response(body).body.getReader(),decoder=new TextDecoder();
+  const abort=()=>{void reader.cancel(signal.reason).catch(()=>{});};
+  signal?.addEventListener('abort',abort,{once:true});
+  try {
+    if(signal?.aborted)abort();
+    let text='';
+    for(;;) {
+      signal?.throwIfAborted();
+      const {done,value}=await reader.read();
+      signal?.throwIfAborted();
+      if(done)return text+decoder.decode();
+      text+=decoder.decode(value,{stream:true});
+    }
+  } finally {
+    signal?.removeEventListener('abort',abort);
+    reader.releaseLock();
+  }
+}
+
 const readSmall=file=>{if(fs.statSync(file).size>64*1024)throw Error('too large');return fs.readFileSync(file,'utf8');};
 // Kimi's userData (Electron's, named for the package "kimi-desktop").
 function userDataDir({home=os.homedir(), platform=process.platform, appdata=process.env.APPDATA}={}) {
@@ -286,9 +377,9 @@ function readKeys(file) {
 // A Windows path is taken apart as one wherever the plugin runs (tests).
 const pathOf = f => /^(?:[A-Za-z]:[\\/]|\\\\)/.test(f)?path.win32:path;
 
-// Read the live Work sign-in, including after rotation. Never consume its
-// refresh token or write the desktop app's configuration. The internal field
-// is called kimiCode, but this credential is issued for agent-gw (Work).
+// Read Work credentials live. Only explicit sign-in can import the web pair;
+// usage of a reference-only account just rereads its web access token.
+// Kimi owns these files; this plugin never writes them.
 function readDesktop(file=desktopFile()) {
   const P=pathOf(file),daimon=P.dirname(file),share=P.dirname(daimon);
   if(!fs.existsSync(file)) {
@@ -303,6 +394,7 @@ function readDesktop(file=desktopFile()) {
     if(typeof work?.apiKey!=='string'||!work.apiKey || typeof web?.accessToken!=='string'||!web.accessToken
       || typeof web.userId!=='string'||!web.userId || work.baseUrl?.replace(/\/$/,'')!==BASE) throw expired();
     return {workToken:work.apiKey,webToken:web.accessToken,deviceId:readDeviceId(file),
+      webRefresh:typeof web.refreshToken==='string' ? web.refreshToken : '',
       uid:accountUid(web.userId),keys:readKeys(P.join(daimon,'kimi-code-key.json'))};
   } catch {throw Object.assign(expired(),{file});}
 }
@@ -342,7 +434,7 @@ function workConfigRows(payload) {
   const list=[...(Array.isArray(pick(payload,'models','models'))?pick(payload,'models','models'):[]),
     ...(Array.isArray(pick(payload,'moreModels','more_models'))?pick(payload,'moreModels','more_models'):[])];
   if(list.length>100)throw Error('Kimi Work 模型目录暂不可用。');
-  const out={};
+  const out={},fast=[];
   for(const m of list) {
     const rp=pick(m,'requestParams','request_params'),display=pick(m,'display','display');
     const dc=pick(m,'daimonModelConfig','daimon_model_config');
@@ -365,6 +457,10 @@ function workConfigRows(payload) {
     const has=c=>Array.isArray(caps)&&caps.includes(c);
     const image=has('image_in'),thinking=has('thinking')||Object.keys(variants).length>0;
     const max=Number(pick(dc,'maxContextSize','max_context_size'))||262144;
+    const speeds=pick(m,'speedOptions','speed_options');
+    // Only the signed-in menu says available: asked without a sign-in it leaves
+    // that out, for accounts with the plan and without it alike.
+    if(Array.isArray(speeds)&&speeds.some(x=>pick(x,'speedValue','speed_value')==='fast'&&x.available===true))fast.push(id);
     const output=Number(pick(rp,'maxTokens','max_tokens'))||32768;
     out[id]={id,name:String(pick(display,'displayName','display_name')||'').trim()||id,
       api:{id,url:BASE,npm:'@ai-sdk/openai-compatible'},
@@ -375,10 +471,17 @@ function workConfigRows(payload) {
         input:{text:true,image,video:false,audio:false,pdf:false},output:{text:true}},
       variants};
   }
+  // After the loop: a model Kimi itself calls <id>-fast keeps its own row.
+  for(const id of fast) {
+    const row=out[id],fastId=id+FAST_SUFFIX;
+    // fastOf is for fastIds alone: magpie's host reads only the fields it knows.
+    if(!out[fastId])out[fastId]={...row,id:fastId,name:row.name+' Fast',api:{...row.api,id:fastId},fastOf:id};
+    Object.assign(row,FAST_ROW);
+  }
   return out;
 }
 
-function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platform=process.platform}={}) {
+function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platform=process.platform,now=Date.now}={}) {
   // The account's session: Kimi's own sign-in when the account is the one
   // Kimi is signed in to, else its Work key from Kimi's key store, with no
   // web sign-in (Kimi keeps only the current user's), so its allowance
@@ -393,7 +496,7 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
   };
   async function jsonRequest(url,token,body,signal,deviceId) {
     const response=await fetchImpl(url,{method:body===undefined?'GET':'POST',
-      headers:{...(token?{Authorization:'Bearer '+token}:{}),...(url.startsWith(BASE)?workHeaders(deviceId):webHeaders(platform)),'Accept':'application/json',
+      headers:{...(token?{Authorization:'Bearer '+token}:{}),...(url===REFRESH?refreshHeaders(platform):url.startsWith(BASE)?workHeaders(deviceId):webHeaders(platform)),'Accept':'application/json',
         ...(body===undefined?{}:{'Content-Type':'application/json','Connect-Protocol-Version':'1'})},
       ...(body===undefined?{}:{body:JSON.stringify(body)}),signal:signal||AbortSignal.timeout(15000),redirect:'error'});
     if(response.status===401)throw Object.assign(expired(),{status:401});
@@ -402,6 +505,67 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
     const text=await response.text();
     if(Buffer.byteLength(text)>2*1024*1024)throw Error('Kimi Work 响应过大。');
     try{return JSON.parse(text);}catch{throw Error('Kimi Work 响应格式无效。');}
+  }
+  // Only auth.refresh rotates. Magpie commits its return value under the auth
+  // store lock, checking that the original access/refresh pair still stands.
+  // A plugin-side getAuth + auth.set cannot make that check atomic.
+  // Remember rotations after a failed host save, by exact input pair rather
+  // than uid: a reconnect can have the same uid and independent credentials.
+  const renewing=new Map(), renewed=new Map();
+  const valid=auth=>auth?.source==='kimi-work-desktop' && typeof auth.uid==='string' && !!auth.uid;
+  const hasPair=auth=>valid(auth) && typeof auth.access==='string' && !!auth.access
+    && typeof auth.refresh==='string' && !!auth.refresh;
+  const credentialKey=auth=>JSON.stringify([auth.uid,auth.access,auth.refresh]);
+  const latest=auth=>{
+    const seen=new Set();let a=auth;
+    for(let key=credentialKey(a);renewed.has(key)&&!seen.has(key);key=credentialKey(a)) {
+      seen.add(key);a={...a,...renewed.get(key)};
+    }
+    return a;
+  };
+  const remember=(key,pair)=>{
+    // A server-expired replacement refresh token cannot recover that entry.
+    for(const [k,v] of renewed) {
+      const until=expiry(v.refresh);
+      if(until>0 && until<=now())renewed.delete(k);
+    }
+    renewed.set(key,pair);
+  };
+  const due=auth=>auth.expires>0 && auth.expires<=now()+REFRESH_LEAD;
+  async function renew(auth) {
+    const a=latest(auth);
+    if(!due(a))return a;
+    // A reconnect is a new token lineage even when it has the same user id.
+    // It must not wait for (or inherit an error from) the previous login.
+    const key=credentialKey(a);
+    let run=renewing.get(key);
+    if(!run)run=(async()=>{
+      let j;
+      try {j=await jsonRequest(REFRESH,undefined,{refresh_token:a.refresh});}
+      catch(error) {
+        // Membership and Work have independent credentials. The host treats
+        // "expired" as the whole provider account lapsing, even if usage later
+        // says "kept". Throw a membership-only failure to retain retry backoff
+        // and the working Work key; reconnect remains an explicit action.
+        if(error?.status===401)throw Object.assign(Error('Kimi Work 会员登录续期被拒绝，请重新连接 Kimi Work（magpie plugin login kimi-work）以恢复自动续期。'),
+          {signIn:'kept',code:'kimi_work_membership_expired',status:401});
+        throw Error('Kimi Work 登录续期暂不可用，请稍后重试。');
+      }
+      const access=j?.access_token??j?.accessToken,refresh=j?.refresh_token??j?.refreshToken;
+      const expires=expiry(access),oldSub=tokenClaims(a.access).sub,newSub=tokenClaims(access).sub;
+      if(typeof access!=='string'||!access||typeof refresh!=='string'||!refresh||expires<=now()||!Number.isFinite(expires)
+        || (oldSub && newSub && oldSub!==newSub))throw Error('Kimi Work 续期响应格式无效。');
+      return {access,refresh,expires};
+    })();
+    renewing.set(key,run);
+    try {
+      const pair=await run;
+      // Also advance an older stored input when its cached access token has
+      // expired during a continuing save failure. Its refresh must stay live.
+      remember(key,pair);
+      renewed.set(credentialKey(auth),pair);
+      return {...auth,...pair};
+    } finally {if(renewing.get(key)===run)renewing.delete(key);}
   }
   // Work's menu, as the desktop asks it with its web sign-in. When that
   // ask fails (the web sign-in in Kimi's file has gone stale, which
@@ -412,11 +576,15 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
   // Through 0.1.9 a failed ask was dropped without a word, so the list was
   // /models' alone (k3-agent, k2d8-preview) and K3.1 Pro was missing with
   // nothing in the log. Each failure is logged now, without the token.
-  async function menu(s) {
+  async function menu(s,auth) {
     let why='no web sign-in';
-    if(s.webToken) {
+    // The membership sign-in magpie renews, where the account has one; the
+    // desktop's own can be long expired. The fallback below, with no sign-in,
+    // never says available, so it never offers fast.
+    const token=hasPair(auth)?auth.access:s.webToken;
+    if(token) {
       try {
-        const rows=workConfigRows(await jsonRequest(CONFIG,s.webToken,{}));
+        const rows=workConfigRows(await jsonRequest(CONFIG,token,{}));
         if(Object.keys(rows).length)return rows;
         why='a reply with no models';
       } catch(error) {why=error?.status?'HTTP '+error.status:(error?.name==='TimeoutError'?'timed out':error?.cause?.code||error?.message||String(error));}
@@ -427,6 +595,15 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
       console.warn('kimi-work: DescribeKimiWorkConfig without a sign-in failed ('+(error?.status?'HTTP '+error.status:error?.message||String(error))+'); listing /models alone');
       throw error;
     }
+  }
+  // What each account's menu offers fast on. Read again with the models, and
+  // here for a fast request that comes before them, as after a restart.
+  const offered=new Map();
+  async function fastOffered(s,auth) {
+    if(offered.has(s.uid))return offered.get(s.uid);
+    const ids=fastIds(await menu(s,auth).catch(()=>({})));
+    offered.set(s.uid,ids);
+    return ids;
   }
   return {
     config:async cfg=>{
@@ -441,7 +618,7 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
       provider:ID,
       maxConcurrency:1,
       methods:[{type:'oauth',label:'使用本机 Kimi Work 登录',authorize:async()=>({
-        url:'',method:'auto',instructions:'读取本机 Kimi 桌面版的 Work 登录；不会使用 Kimi Code API Key。',
+        url:'',method:'auto',instructions:'读取本机 Kimi Work 登录；支持会员续期，不修改桌面配置。',
         callback:async()=>{
           let s;
           try{s=readSession();}
@@ -458,16 +635,22 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
             const why=error?.status?'HTTP '+error.status:error?.name==='TimeoutError'?'超时':error?.cause?.code||error?.message||'未知网络错误';
             return {type:'failed',error:'已找到本机 Kimi Work 登录，但连接 Kimi Work 失败（'+why+'），请检查网络后再试。'};
           }
-          // Only an account reference is saved in Magpie. Actual credentials
-          // stay in Kimi's own files and are reread for every operation.
-          // Each Kimi user is an account of its own, named by the start of
-          // its hashed uid, so a second one signed in sits beside the first
-          // (magpie keeps one per accountId and uid) and the two are told
-          // apart (#440).
-          return {type:'success',access:'',refresh:'',expires:0,source:'kimi-work-desktop',
+          // A user keeps a separate account id (#440). Import a complete web
+          // pair when available; older desktops still get a reference account.
+          const pair=typeof s.webRefresh==='string'&&s.webRefresh
+            ? {access:s.webToken,refresh:s.webRefresh,expires:expiry(s.webToken)}
+            : {access:'',refresh:'',expires:0};
+          return {type:'success',...pair,source:'kimi-work-desktop',
             accountId:'Kimi Work · '+s.uid.slice(0,6),uid:s.uid};
         },
       })}],
+      refreshLead:REFRESH_LEAD,
+      async refresh(auth) {
+        if(!hasPair(auth))return;
+        const next=await renew(auth);
+        if(next.access!==auth.access || next.refresh!==auth.refresh)
+          return {access:next.access,refresh:next.refresh,expires:next.expires};
+      },
       loader:async getAuth=>({
         baseURL:BASE,apiKey:'local-desktop-session',
         async fetch(input,init={}) {
@@ -477,7 +660,7 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
             ||url.username||url.password||url.search||url.hash||(request?.method||init.method||'POST')!=='POST') {
             throw Error('Kimi Work 仅接受官方 Work 网关的模型请求。');
           }
-          const s=current(await getAuth());
+          const auth=await getAuth(),s=current(auth);
           const headers=new Headers(request?request.headers:init.headers);
           for(const key of ['authorization','x-api-key','cookie','host','content-length','origin'])headers.delete(key);
           // magpie's own x-magpie-* hints are for the plugin, not for Kimi.
@@ -488,37 +671,57 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
           // Preserve messages, stream and abort signal, and tools but for
           // the schema shapes Kimi refuses (moonshotTools). There is no
           // fallback to api.kimi.com, a Code API key, or another provider.
+          const signal=request?request.signal:init.signal;
           const raw=request?request.body:init.body;
           let body=raw;
-          if(raw!=null&&typeof raw!=='string')body=await new Response(raw).text();
+          if(raw!=null&&typeof raw!=='string')body=await bodyText(raw,signal);
+          signal?.throwIfAborted();
           if(body!=null)body=moonshotTools(body);
-          const options={...init,body,signal:request?request.signal:init.signal};
+          const speed=fastSpeed(body,asksFast(body)?await fastOffered(s,auth):new Map());
+          body=speed.body;
+          if(speed.fast)headers.set(SPEED_HEADER,'fast');
+          const options={...init,body,signal};
           if(body==null)delete options.body;
           let response;
           try { response=await fetchImpl(BASE+'/chat/completions',{...options,method:'POST',headers,redirect:'error'}); }
           catch(error) { if(options.signal?.aborted)throw error; throw unavailable(error); }
           if(response.status===401) { await response.body?.cancel(); throw s.away?notHere(true):expired(); }
+          // Kimi says a spent allowance with a 403 ("You've reached your
+          // usage limit for this billing cycle", resource_exhausted
+          // "insufficient balance"), which magpie reads as a key fault and
+          // keeps sending to the spent account (#465). Like Devin's and
+          // Qoder's, a spent quota goes out as a 429, so magpie rests that
+          // account and asks the next; Kimi's body and headers are kept.
+          if(response.status===403) {
+            const text=await response.text(),spent=spentQuota(text),h=new Headers(response.headers);
+            // The text is already decoded: its old length and encoding no longer hold.
+            h.delete('content-encoding');h.delete('content-length');
+            return new Response(text,{status:spent?429:403,statusText:spent?'Too Many Requests':response.statusText,headers:h});
+          }
           // Magpie classifies rate vs quota from the upstream response. Keep
           // its wording, reset details and Retry-After instead of guessing.
           return response;
         },
       }),
-      // The allowance is read with Kimi's web sign-in (kimiWeb), not the
-      // Work one: the desktop rewrites it in its file only while it runs, so
-      // a closed desktop leaves a token www.kimi.com answers 401 "Session
-      // expired". Through 0.1.10 every failure was thrown, which magpie
-      // shows as a bare "暂时无法获取额度" with the reason only in a tooltip,
-      // and a 401 marked the Work account signed out though chat (Work's
-      // own token) still worked. A failure is now the card's error, and
-      // the Work sign-in is kept.
+      // Paired accounts use the host's saved access token. Reference-only
+      // accounts keep upstream's read-only desktop path, without migration or
+      // refresh consumption; away accounts never borrow the current user's web
+      // sign-in. Membership failures leave the independent Work key usable.
       usage:async getAuth=>{
-        const s=current(await getAuth());
-        const plan='Kimi Work · 会员共享额度';
-        if(s.away)return {plan,windows:[],error:'这个账号不是 Kimi 桌面版当前登录的账号，切换到它后才能读取会员额度（对话不受影响）',signIn:'kept'};
+        const auth=await getAuth(),paired=hasPair(auth),plan='月度共享额度';
+        let token;
+        if(paired)token=auth.access;
+        else {
+          const s=current(auth);
+          if(s.away)return {plan,windows:[],error:'这个账号不是 Kimi 桌面版当前登录的账号，切换到它后才能读取会员额度（对话不受影响）',signIn:'kept'};
+          token=s.webToken;
+        }
         let j;
-        try {j=await jsonRequest(MEMBER+'GetSubscriptionStats',s.webToken,{});}
+        try {j=await jsonRequest(MEMBER+'GetSubscriptionStats',token,{});}
         catch(error) {
-          const why=error?.status===401?'Kimi 网页登录已过期，打开一次 Kimi 桌面版即可刷新额度（对话不受影响）'
+          const why=error?.status===401?(paired
+            ? 'Kimi 会员登录已过期，请重新连接 Kimi Work 以恢复额度读取（对话不受影响）'
+            : 'Kimi 网页登录已过期，打开一次 Kimi 桌面版即可刷新额度（对话不受影响）')
             :error?.name==='TimeoutError'?'读取 Kimi 会员额度超时':String(error?.message||error);
           console.warn('kimi-work: GetSubscriptionStats failed ('+(error?.status?'HTTP '+error.status:why)+')');
           return {plan,windows:[],error:why,signIn:'kept'};
@@ -526,7 +729,10 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
         // Connect JSON leaves a zero out: a balance with no ratio is 0% used.
         const b=pick(j,'subscriptionBalance','subscription_balance'),used=isObj(b)?percent(pick(b,'amountUsedRatio','amount_used_ratio')??0):undefined;
         if(used===undefined)return {plan,windows:[],error:'Kimi 会员额度回复里没有共享额度（subscriptionBalance）',signIn:'kept'};
-        return {plan,windows:[{name:'会员共享额度',used}]};
+        const windows=[{name:'本月',used}],code=percent(pick(b,'kimiCodeUsedRatio','kimi_code_used_ratio'));
+        // Code is a share of the same pool, not a second remaining allowance.
+        if(code!==undefined)windows[0].display='Code 已用 '+Number(code.toFixed(2))+'%（占总额）';
+        return {plan,windows};
       },
     },
     provider:{id:ID,models:async(provider,{auth}={})=>{
@@ -535,18 +741,19 @@ function createPlugin({readSession=readDesktop,fetchImpl=globalThis.fetch,platfo
       // Both lists, the desktop's menu first. Either one failing leaves the
       // other; both failing throws, so the last good list is kept.
       const [cfgList,gw]=await Promise.allSettled([
-        menu(s),
+        menu(s,auth),
         jsonRequest(BASE+'/models',s.workToken,undefined,undefined,s.deviceId).then(modelRows)]);
       const a=cfgList.status==='fulfilled'?cfgList.value:{},b=gw.status==='fulfilled'?gw.value:{};
+      if(cfgList.status==='fulfilled')offered.set(s.uid,fastIds(a));
       if(gw.status==='rejected'&&!Object.keys(a).length)throw gw.reason;
       const out={...a};
       // An id both list keeps /models' row (the gateway's own context and
       // image flags) under the desktop's name for it.
-      for(const [id,row] of Object.entries(b))out[id]=out[id]?{...row,name:out[id].name}:row;
+      for(const [id,row] of Object.entries(b))out[id]=out[id]?{...row,name:out[id].name,...(out[id].serviceTiers?FAST_ROW:{})}:row;
       return out;
     }},
   };
 }
 
 export default async function KimiWorkProvider(){return createPlugin();}
-export const _internal={createPlugin,moonshotTools,moonshotSchema,readDesktop,readKeys,desktopFile,shareDir,userDataDir,modelRows,workConfigRows,BASE,MEMBER,CONFIG,UA,workHeaders,webHeaders,readDeviceId};
+export const _internal={createPlugin,fastSpeed,fastIds,spentQuota,moonshotTools,moonshotSchema,readDesktop,readKeys,desktopFile,shareDir,userDataDir,modelRows,workConfigRows,BASE,MEMBER,CONFIG,UA,workHeaders,webHeaders,refreshHeaders,readDeviceId,REFRESH,REFRESH_LEAD,expiry};

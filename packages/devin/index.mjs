@@ -17,6 +17,13 @@ import { isAbsolute, join, relative, resolve } from "node:path"
 
 const ID = "devin"
 const CHAT = "@ai-sdk/openai-compatible"
+// Devin's Claude models are asked on Anthropic's Messages API, so the
+// client's own blocks and cache marks reach the plugin as it sent them
+// (#566); every other model stays on chat completions
+const ANTHROPIC = "@ai-sdk/anthropic"
+const isClaude = (id) => /claude/i.test(String(id))
+const npmOf = (id) => (isClaude(id) ? ANTHROPIC : CHAT)
+const variantOf = (id, e) => (isClaude(id) ? { effort: e } : { reasoningEffort: e })
 
 const SERVER = "https://server.codeium.com"
 const AUTHORIZE = "https://app.devin.ai/auth/cli/continue"
@@ -34,16 +41,19 @@ const RETRY = 60 * 1000
 
 // ---- models ---------------------------------------------------------------------
 
-// Devin's list as `devin models list --format json` gave it (2026-10-14),
+// Devin's list as `devin models list --format json` gave it (2026-11-05),
 // less Adaptive and Fusion, which route between models inside Devin's own
 // agent and aren't served by the API: family id, label, aliases, and each
-// variant's id, label, context and output. Inkling and Claude Sonnet 4.5,
-// gone from that list, stay for the accounts still offered them. The
-// account's own list, from Devin (GetCliModelConfigs) or else the CLI,
-// replaces it.
+// variant's id, label, context and output. SWE-2.1 is from 2026-11-27's
+// GetCliModelConfigs (its model_info's window, as every window since:
+// limitsFrom). Models gone from that list —
+// Inkling, Claude Sonnet 4.5, SWE-1.7 Lightning and the rest at the end —
+// stay for the accounts still offered them. The account's own list, from
+// Devin (GetCliModelConfigs) or else the CLI, replaces it.
 const SNAPSHOT = [
+  ["swe-2-1","SWE-2.1",[],[["swe-2-1-medium","SWE-2.1 Medium",262144,65536],["swe-2-1","SWE-2.1",262144,65536],["swe-2-1-low","SWE-2.1 Low",262144,65536],["swe-2-1-high","SWE-2.1 High",262144,65536],["swe-2-1-xhigh","SWE-2.1 XHigh",262144,65536],["swe-2-1-max","SWE-2.1 Max",262144,65536]]],
   ["swe-2","SWE-2",["swe"],[["swe-2-high","SWE-2 High",262000,128000],["swe-2-medium","SWE-2 Medium",262000,128000],["swe-2-max","SWE-2 Max",262000,128000]]],
-  ["swe-1.7-lightning","SWE-1.7 Lightning",[],[["swe-1-7-lightning","SWE-1.7 Lightning Max",202752,96000],["swe-1-7-lightning-medium","SWE-1.7 Lightning Medium",202752,96000]]],
+  ["swe-2-flash","SWE-2 Flash",[],[["swe-2-flash-medium","SWE-2 Flash Medium",262144,131072],["swe-2-flash-high","SWE-2 Flash High",262144,131072],["swe-2-flash-max","SWE-2 Flash Max",262144,131072]]],
   ["claude-fable-5-1","Claude Fable 5.1",["fable"],[["claude-fable-5-1-medium","Claude Fable 5.1 Medium",1000000,128000],["claude-fable-5-1-low","Claude Fable 5.1 Low",1000000,128000],["claude-fable-5-1-high","Claude Fable 5.1 High",1000000,128000],["claude-fable-5-1-xhigh","Claude Fable 5.1 XHigh",1000000,128000],["claude-fable-5-1-max","Claude Fable 5.1 Max",1000000,128000]]],
   ["claude-opus-5-5","Claude Opus 5.5",[],[["claude-opus-5-5-medium","Claude Opus 5.5 Medium",1000000,128000],["claude-opus-5-5-low","Claude Opus 5.5 Low",1000000,128000],["claude-opus-5-5-high","Claude Opus 5.5 High",1000000,128000],["claude-opus-5-5-xhigh","Claude Opus 5.5 XHigh",1000000,128000],["claude-opus-5-5-max","Claude Opus 5.5 Max",1000000,128000],["claude-opus-5-5-low-fast","Claude Opus 5.5 Low Fast",1000000,128000],["claude-opus-5-5-medium-fast","Claude Opus 5.5 Medium Fast",1000000,128000],["claude-opus-5-5-high-fast","Claude Opus 5.5 High Fast",1000000,128000],["claude-opus-5-5-xhigh-fast","Claude Opus 5.5 XHigh Fast",1000000,128000],["claude-opus-5-5-max-fast","Claude Opus 5.5 Max Fast",1000000,128000]]],
   ["gpt-6-astra","GPT-6 Astra",[],[["gpt-6-astra-medium","GPT-6 Astra Medium Thinking",1000000,128000],["gpt-6-astra-low","GPT-6 Astra Low Thinking",1000000,128000],["gpt-6-astra-high","GPT-6 Astra High Thinking",1000000,128000],["gpt-6-astra-xhigh","GPT-6 Astra XHigh Thinking",1000000,128000],["gpt-6-astra-max","GPT-6 Astra Max Thinking",1000000,128000],["gpt-6-astra-low-priority","GPT-6 Astra Low Thinking Fast",1000000,128000],["gpt-6-astra-medium-priority","GPT-6 Astra Medium Thinking Fast",1000000,128000],["gpt-6-astra-high-priority","GPT-6 Astra High Thinking Fast",1000000,128000],["gpt-6-astra-xhigh-priority","GPT-6 Astra XHigh Thinking Fast",1000000,128000],["gpt-6-astra-max-priority","GPT-6 Astra Max Thinking Fast",1000000,128000]]],
@@ -68,19 +78,28 @@ const SNAPSHOT = [
   ["gpt-5.6-terra","GPT-5.6 Terra",[],[["gpt-5-6-terra-none","GPT-5.6 Terra No Thinking",1000000,128000],["gpt-5-6-terra-low","GPT-5.6 Terra Low Thinking",1000000,128000],["gpt-5-6-terra-medium","GPT-5.6 Terra Medium Thinking",1000000,128000],["gpt-5-6-terra-high","GPT-5.6 Terra High Thinking",1000000,128000],["gpt-5-6-terra-xhigh","GPT-5.6 Terra XHigh Thinking",1000000,128000],["gpt-5-6-terra-max","GPT-5.6 Terra Max Thinking",1000000,128000],["gpt-5-6-terra-none-priority","GPT-5.6 Terra No Thinking Fast",1000000,128000],["gpt-5-6-terra-low-priority","GPT-5.6 Terra Low Thinking Fast",1000000,128000],["gpt-5-6-terra-medium-priority","GPT-5.6 Terra Medium Thinking Fast",1000000,128000],["gpt-5-6-terra-high-priority","GPT-5.6 Terra High Thinking Fast",1000000,128000],["gpt-5-6-terra-xhigh-priority","GPT-5.6 Terra XHigh Thinking Fast",1000000,128000],["gpt-5-6-terra-max-priority","GPT-5.6 Terra Max Thinking Fast",1000000,128000]]],
   ["gpt-5.6-luna","GPT-5.6 Luna",[],[["gpt-5-6-luna-none","GPT-5.6 Luna No Thinking",1000000,128000],["gpt-5-6-luna-low","GPT-5.6 Luna Low Thinking",1000000,128000],["gpt-5-6-luna-medium","GPT-5.6 Luna Medium Thinking",1000000,128000],["gpt-5-6-luna-high","GPT-5.6 Luna High Thinking",1000000,128000],["gpt-5-6-luna-xhigh","GPT-5.6 Luna XHigh Thinking",1000000,128000],["gpt-5-6-luna-max","GPT-5.6 Luna Max Thinking",1000000,128000],["gpt-5-6-luna-none-priority","GPT-5.6 Luna No Thinking Fast",1000000,128000],["gpt-5-6-luna-low-priority","GPT-5.6 Luna Low Thinking Fast",1000000,128000],["gpt-5-6-luna-medium-priority","GPT-5.6 Luna Medium Thinking Fast",1000000,128000],["gpt-5-6-luna-high-priority","GPT-5.6 Luna High Thinking Fast",1000000,128000],["gpt-5-6-luna-xhigh-priority","GPT-5.6 Luna XHigh Thinking Fast",1000000,128000],["gpt-5-6-luna-max-priority","GPT-5.6 Luna Max Thinking Fast",1000000,128000]]],
   ["gpt-6-1-sol","GPT-6.1 Sol",[],[["gpt-6-1-sol-low","GPT-6.1 Sol Low Thinking",1000000,128000],["gpt-6-1-sol-medium","GPT-6.1 Sol Medium Thinking",1000000,128000],["gpt-6-1-sol-high","GPT-6.1 Sol High Thinking",1000000,128000],["gpt-6-1-sol-xhigh","GPT-6.1 Sol XHigh Thinking",1000000,128000],["gpt-6-1-sol-max","GPT-6.1 Sol Max Thinking",1000000,128000],["gpt-6-1-sol-low-priority","GPT-6.1 Sol Low Thinking Fast",1000000,128000],["gpt-6-1-sol-medium-priority","GPT-6.1 Sol Medium Thinking Fast",1000000,128000],["gpt-6-1-sol-high-priority","GPT-6.1 Sol High Thinking Fast",1000000,128000],["gpt-6-1-sol-xhigh-priority","GPT-6.1 Sol XHigh Thinking Fast",1000000,128000],["gpt-6-1-sol-max-priority","GPT-6.1 Sol Max Thinking Fast",1000000,128000]]],
-  ["grok-4.5","Grok 4.5",[],[["grok-4-5-low","Grok 4.5 Low",500000,100000],["grok-4-5-medium","Grok 4.5 Medium",500000,100000],["grok-4-5-high","Grok 4.5 High",500000,100000]]],
+  ["gpt-6-1-terra","GPT-6.1 Terra",[],[["gpt-6-1-terra-low","GPT-6.1 Terra Low Thinking",1000000,128000],["gpt-6-1-terra-medium","GPT-6.1 Terra Medium Thinking",1000000,128000],["gpt-6-1-terra-high","GPT-6.1 Terra High Thinking",1000000,128000],["gpt-6-1-terra-xhigh","GPT-6.1 Terra XHigh Thinking",1000000,128000],["gpt-6-1-terra-max","GPT-6.1 Terra Max Thinking",1000000,128000],["gpt-6-1-terra-low-priority","GPT-6.1 Terra Low Thinking Fast",1000000,128000],["gpt-6-1-terra-medium-priority","GPT-6.1 Terra Medium Thinking Fast",1000000,128000],["gpt-6-1-terra-high-priority","GPT-6.1 Terra High Thinking Fast",1000000,128000],["gpt-6-1-terra-xhigh-priority","GPT-6.1 Terra XHigh Thinking Fast",1000000,128000],["gpt-6-1-terra-max-priority","GPT-6.1 Terra Max Thinking Fast",1000000,128000]]],
   ["grok-4-6","Grok 4.6",[],[["grok-4-6-low","Grok 4.6 Low",500000,100000],["grok-4-6-medium","Grok 4.6 Medium",500000,100000],["grok-4-6-high","Grok 4.6 High",500000,100000],["grok-4-6-xhigh","Grok 4.6 XHigh",500000,100000]]],
   ["grok-4-7","Grok 4.7",[],[["grok-4-7-low","Grok 4.7 Low",500000,100000],["grok-4-7-medium","Grok 4.7 Medium",500000,100000],["grok-4-7-high","Grok 4.7 High",500000,100000],["grok-4-7-xhigh","Grok 4.7 XHigh",500000,100000]]],
-  ["inkling","Inkling",[],[["inkling-none","Inkling None",1048576,131072],["inkling-low","Inkling Low",1048576,131072],["inkling-medium","Inkling Medium",1048576,131072],["inkling-high","Inkling High",1048576,131072],["inkling-xhigh","Inkling X-High",1048576,131072],["inkling-max","Inkling Max",1048576,131072]]],
-  ["glm-5-3-flash","GLM-5.3 Flash",[],[["glm-5-3-flash-low","GLM-5.3 Flash Low",1000000,128000],["glm-5-3-flash-high","GLM-5.3 Flash High",1000000,128000],["glm-5-3-flash-max","GLM-5.3 Flash Max",1000000,128000]]],
+  ["muse-wonder-1-0","Muse Wonder",[],[["muse-wonder-1-0-minimal","Muse Wonder Minimal",1048576,131072],["muse-wonder-1-0-low","Muse Wonder Low",1048576,131072],["muse-wonder-1-0-medium","Muse Wonder Medium",1048576,131072],["muse-wonder-1-0-high","Muse Wonder High",1048576,131072],["muse-wonder-1-0-xhigh","Muse Wonder XHigh",1048576,131072],["muse-wonder-1-0-max","Muse Wonder Max",1048576,131072]]],
+  ["nemotron-3-5-super","Nemotron 3.5 Super",[],[["nemotron-3-5-super-none","Nemotron 3.5 Super None",1048576,65536],["nemotron-3-5-super-medium","Nemotron 3.5 Super Medium",1048576,65536],["nemotron-3-5-super-high","Nemotron 3.5 Super High",1048576,65536]]],
+  ["glm-5-3-flash","GLM-5.3 Flash",[],[["glm-5-3-flash-low","GLM-5.3 Flash Low",1000000,131072],["glm-5-3-flash-high","GLM-5.3 Flash High",1000000,131072],["glm-5-3-flash-max","GLM-5.3 Flash Max",1000000,131072]]],
   ["deepseek-v4-flash","DeepSeek V4 Flash",[],[["deepseek-v4-flash-high","DeepSeek V4 Flash High",1048576,384000],["deepseek-v4-flash-max","DeepSeek V4 Flash Max",1048576,384000]]],
-  ["deepseek-v4-1-flash","DeepSeek V4.1 Flash",[],[["deepseek-v4-1-flash-high","DeepSeek V4.1 Flash High",1048576,384000],["deepseek-v4-1-flash-max","DeepSeek V4.1 Flash Max",1048576,384000]]],
+  ["deepseek-v4-1-flash-1017","DeepSeek V4.1 Flash",[],[["deepseek-v4-1-flash-1017-none","DeepSeek V4.1 Flash None",1048576,384000],["deepseek-v4-1-flash-1017-low","DeepSeek V4.1 Flash Low",1048576,384000],["deepseek-v4-1-flash-1017-high","DeepSeek V4.1 Flash High",1048576,384000],["deepseek-v4-1-flash-1017-max","DeepSeek V4.1 Flash Max",1048576,384000]]],
   ["swe-1.7","SWE-1.7",[],[["swe-1-7","SWE-1.7 Max",262000,128000],["swe-1-7-medium","SWE-1.7 Medium",262000,128000]]],
   ["claude-opus-4.6","Claude Opus 4.6",[],[["claude-opus-4-6","Claude Opus 4.6",200000,128000],["claude-opus-4-6-thinking","Claude Opus 4.6 Thinking",200000,128000],["claude-opus-4-6-1m","Claude Opus 4.6 1M",1000000,128000],["claude-opus-4-6-thinking-1m","Claude Opus 4.6 Thinking 1M",1000000,128000]]],
   ["gpt-5.4","GPT-5.4",[],[["gpt-5-4-none","GPT-5.4 No Thinking",272000,128000],["gpt-5-4-low","GPT-5.4 Low Thinking",272000,128000],["gpt-5-4-medium","GPT-5.4 Medium Thinking",272000,128000],["gpt-5-4-high","GPT-5.4 High Thinking",272000,128000],["gpt-5-4-xhigh","GPT-5.4 XHigh Thinking",272000,128000],["gpt-5-4-none-priority","GPT-5.4 No Thinking Fast",272000,128000],["gpt-5-4-low-priority","GPT-5.4 Low Thinking Fast",272000,128000],["gpt-5-4-medium-priority","GPT-5.4 Medium Thinking Fast",272000,128000],["gpt-5-4-high-priority","GPT-5.4 High Thinking Fast",272000,128000],["gpt-5-4-xhigh-priority","GPT-5.4 XHigh Thinking Fast",272000,128000]]],
   ["gpt-5.5","GPT-5.5",["gpt"],[["gpt-5-5-none","GPT-5.5 No Thinking",272000,128000],["gpt-5-5-low","GPT-5.5 Low Thinking",272000,128000],["gpt-5-5-medium","GPT-5.5 Medium Thinking",272000,128000],["gpt-5-5-high","GPT-5.5 High Thinking",272000,128000],["gpt-5-5-xhigh","GPT-5.5 XHigh Thinking",272000,128000],["gpt-5-5-none-priority","GPT-5.5 No Thinking Fast",272000,128000],["gpt-5-5-low-priority","GPT-5.5 Low Thinking Fast",272000,128000],["gpt-5-5-medium-priority","GPT-5.5 Medium Thinking Fast",272000,128000],["gpt-5-5-high-priority","GPT-5.5 High Thinking Fast",272000,128000],["gpt-5-5-xhigh-priority","GPT-5.5 XHigh Thinking Fast",272000,128000]]],
   ["gpt-5.4-mini","GPT-5.4 Mini",[],[["gpt-5-4-mini-low","GPT-5.4 Mini Low Thinking",400000,128000],["gpt-5-4-mini-medium","GPT-5.4 Mini Medium Thinking",400000,128000],["gpt-5-4-mini-high","GPT-5.4 Mini High Thinking",400000,128000],["gpt-5-4-mini-xhigh","GPT-5.4 Mini XHigh Thinking",400000,128000]]],
   ["claude-sonnet-4.6","Claude Sonnet 4.6",[],[["claude-sonnet-4-6","Claude Sonnet 4.6",200000,128000],["claude-sonnet-4-6-thinking","Claude Sonnet 4.6 Thinking",200000,128000],["claude-sonnet-4-6-1m","Claude Sonnet 4.6 1M",1000000,128000],["claude-sonnet-4-6-thinking-1m","Claude Sonnet 4.6 Thinking 1M",1000000,128000]]],
+  ["kimi-k2.6","Kimi K2.6",[],[["kimi-k2-6","Kimi K2.6",262144,8192]]],
+  ["kimi-k2.7","Kimi K2.7",[],[["kimi-k2-7","Kimi K2.7",262144,16000]]],
+  ["nemotron-3-ultra","Nemotron 3 Ultra",[],[["nemotron-3-ultra-none","Nemotron 3 Ultra None",1000000,32768],["nemotron-3-ultra-medium","Nemotron 3 Ultra Medium",1000000,32768],["nemotron-3-ultra-high","Nemotron 3 Ultra High",1000000,32768]]],
+  ["swe-1.6","SWE-1.6",[],[["swe-1-6","SWE-1.6",200000,128000]]],
+  ["deepseek-v4-pro","DeepSeek V4 Pro",[],[["deepseek-v4-pro-high","DeepSeek V4 Pro High",1048576,384000],["deepseek-v4-pro-max","DeepSeek V4 Pro Max",1048576,384000]]],
+  ["swe-1.7-lightning","SWE-1.7 Lightning",[],[["swe-1-7-lightning","SWE-1.7 Lightning Max",202752,96000],["swe-1-7-lightning-medium","SWE-1.7 Lightning Medium",202752,96000]]],
+  ["inkling","Inkling",[],[["inkling-none","Inkling None",1048576,131072],["inkling-low","Inkling Low",1048576,131072],["inkling-medium","Inkling Medium",1048576,131072],["inkling-high","Inkling High",1048576,131072],["inkling-xhigh","Inkling X-High",1048576,131072],["inkling-max","Inkling Max",1048576,131072]]],
+  ["grok-4.5","Grok 4.5",[],[["grok-4-5-low","Grok 4.5 Low",500000,100000],["grok-4-5-medium","Grok 4.5 Medium",500000,100000],["grok-4-5-high","Grok 4.5 High",500000,100000]]],
   ["gpt-5.2","GPT-5.2",[],[["MODEL_GPT_5_2_LOW","GPT-5.2 Low Thinking",384000,128000],["MODEL_GPT_5_2_MEDIUM","GPT-5.2 Medium Thinking",384000,128000],["MODEL_GPT_5_2_NONE","GPT-5.2 No Thinking",384000,128000],["MODEL_GPT_5_2_HIGH","GPT-5.2 High Thinking",384000,128000],["MODEL_GPT_5_2_XHIGH","GPT-5.2 XHigh Thinking",384000,128000]]],
   ["claude-opus-4.5","Claude Opus 4.5",[],[["MODEL_CLAUDE_4_5_OPUS","Claude Opus 4.5",200000,64000],["MODEL_CLAUDE_4_5_OPUS_THINKING","Claude Opus 4.5 Thinking",200000,64000]]],
   ["Claude Haiku 4.5","Claude Haiku 4.5",[],[["MODEL_PRIVATE_11","Claude Haiku 4.5",200000,64000]]],
@@ -88,17 +107,29 @@ const SNAPSHOT = [
   ["GPT-4.1","GPT-4.1",[],[["MODEL_CHAT_GPT_4_1_2025_04_14","GPT-4.1",1047576,32768]]],
   ["gpt-5.1","GPT-5.1",[],[["MODEL_PRIVATE_12","GPT-5.1 No Thinking",272000,128000],["MODEL_PRIVATE_13","GPT-5.1 Low Thinking",272000,128000],["MODEL_PRIVATE_14","GPT-5.1 Medium Thinking",272000,128000],["MODEL_PRIVATE_15","GPT-5.1 High Thinking",272000,128000]]],
   ["gpt-5.3-codex","GPT-5.3-Codex",["codex"],[["gpt-5-3-codex-low","GPT-5.3-Codex Low",400000,128000],["gpt-5-3-codex-medium","GPT-5.3-Codex Medium",400000,128000],["gpt-5-3-codex-high","GPT-5.3-Codex High",400000,128000],["gpt-5-3-codex-xhigh","GPT-5.3-Codex X-High",400000,128000],["gpt-5-3-codex-low-priority","GPT-5.3-Codex Low Fast",400000,128000],["gpt-5-3-codex-medium-priority","GPT-5.3-Codex Medium Fast",400000,128000],["gpt-5-3-codex-high-priority","GPT-5.3-Codex High Fast",400000,128000],["gpt-5-3-codex-xhigh-priority","GPT-5.3-Codex XHigh Fast",400000,128000]]],
-  ["kimi-k2.6","Kimi K2.6",[],[["kimi-k2-6","Kimi K2.6",262144,8192]]],
-  ["kimi-k2.7","Kimi K2.7",[],[["kimi-k2-7","Kimi K2.7",262144,16000]]],
-  ["nemotron-3-ultra","Nemotron 3 Ultra",[],[["nemotron-3-ultra-none","Nemotron 3 Ultra None",1000000,32768],["nemotron-3-ultra-medium","Nemotron 3 Ultra Medium",1000000,32768],["nemotron-3-ultra-high","Nemotron 3 Ultra High",1000000,32768]]],
-  ["swe-1.6","SWE-1.6",[],[["swe-1-6","SWE-1.6",200000,128000]]],
   ["swe-1.6-fast","SWE-1.6 Fast",[],[["swe-1-6-fast","SWE-1.6 Fast",200000,128000]]],
   ["gemini-3.1-pro","Gemini 3.1 Pro",[],[["gemini-3-1-pro-low","Gemini 3.1 Pro Low Thinking",1048576,65535],["gemini-3-1-pro-high","Gemini 3.1 Pro High Thinking",1048576,65535]]],
   ["gemini-3.0-flash","Gemini 3 Flash",[],[["MODEL_GOOGLE_GEMINI_3_0_FLASH_MINIMAL","Gemini 3 Flash Minimal",1048576,65535],["MODEL_GOOGLE_GEMINI_3_0_FLASH_LOW","Gemini 3 Flash Low",1048576,65535],["MODEL_GOOGLE_GEMINI_3_0_FLASH_MEDIUM","Gemini 3 Flash Medium",1048576,65535],["MODEL_GOOGLE_GEMINI_3_0_FLASH_HIGH","Gemini 3 Flash High",1048576,65535]]],
-  ["deepseek-v4-pro","DeepSeek V4 Pro",[],[["deepseek-v4-pro-high","DeepSeek V4 Pro High",1048576,384000],["deepseek-v4-pro-max","DeepSeek V4 Pro Max",1048576,384000]]],
 ]
 
 const familiesOf = (rows) => rows.map(([uid, label, aliases, vs]) => ({ uid, label, aliases, models: vs.map(([id, name, context, output]) => ({ id, name, context, output })) }))
+const SNAPSHOT_FAMILIES = familiesOf(SNAPSHOT)
+
+// SNAPSHOT_LIMITS is each SNAPSHOT variant's [context, output].
+const SNAPSHOT_LIMITS = new Map(SNAPSHOT.flatMap(([, , , vs]) => vs.map(([id, , context, output]) => [id, [context, output]])))
+
+// limitsFrom fills a variant's context or output its list left out with
+// SNAPSHOT's for the same id. Since 2026-11 Devin leaves the config's own
+// max_context_tokens (18) out for all but two of its models, so `devin
+// models list` names no window for them (swe-2-1, swe-2-high, every
+// Claude); a 0 went to the client as the model's window, and magpie's
+// Ollama /api/show told 32768 for SWE-2.1, which Hermes turns away under
+// its 64K floor (@noting_ever on X). An id SNAPSHOT doesn't have stays
+// unknown (0): no window is made up.
+function limitsFrom(m) {
+  const [context, output] = SNAPSHOT_LIMITS.get(m.id) ?? [0, 0]
+  return { ...m, context: m.context || context, output: m.output || output }
+}
 
 // parseFamilies reads `devin models list --format json`.
 function parseFamilies(text) {
@@ -119,7 +150,7 @@ function parseFamilies(text) {
       aliases: f.aliases ?? [],
       models: (f.variants ?? [])
         .filter((v) => v?.model_uid)
-        .map((v) => ({ id: v.model_uid, name: v.label || v.model_uid, context: v.max_context_tokens || 0, output: v.max_output_tokens || 0 })),
+        .map((v) => limitsFrom({ id: v.model_uid, name: v.label || v.model_uid, context: v.max_context_tokens || 0, output: v.max_output_tokens || 0 })),
     })
   }
   return out
@@ -174,11 +205,28 @@ const efforts = (f, tier) => {
 
 const tiers = (f) => TIERS.map(([w]) => w).filter((t) => Object.keys(byLevel(f, t)).length > 0)
 
+// suffixed is whether an id is another variant's with a word after its
+// effort that is no tier: SWE-2's swe-2-medium-lightning, which Devin
+// lists at the High cost tier beside the free swe-2-medium (2026-10-15).
+function suffixed(id) {
+  const i = id.lastIndexOf("-")
+  if (i < 0) return false
+  const word = id.slice(i + 1).toLowerCase()
+  return !TIERS.some(([w]) => w === word) && levelOf(id.slice(0, i)) !== ""
+}
+
+// defaultModel is the variant a family's id asks for when no effort is
+// asked: its first that isn't suffixed, as the first Devin lists may be a
+// paid -lightning one; the first when all are.
+function defaultModel(f) {
+  return f.models.find((m) => !suffixed(m.id)) ?? f.models[0]
+}
+
 // defaultLevel is the effort of the variant the family's id asks for when
-// none is asked (its first), medium when that names none.
+// none is asked (defaultModel), medium when that names none.
 function defaultLevel(f) {
   if (f.models.length) {
-    const [t, l] = tierOf(f.models[0].id)
+    const [t, l] = tierOf(defaultModel(f).id)
     if (!t && l) return l
   }
   return "medium"
@@ -202,7 +250,10 @@ function nearest(want, levels) {
 // newest model, which the API takes only as one of its variants — the one
 // at the effort asked for, or the nearest the family has; with none asked,
 // the family's default. A family's fast run is its fast variant at that
-// effort. Any other id (a variant's own) goes as it is.
+// effort. A family the account's list doesn't name (picked from SNAPSHOT's
+// list, which OpenCode's config offers) is SNAPSHOT's family, so swe-2
+// goes as swe-2-high, never as the bare family id Devin takes as no
+// model. Any other id (a variant's own) goes as it is.
 function variantFor(families, model, effort) {
   for (const f of families) {
     if (!named(f, model) || !f.models.length) continue
@@ -210,7 +261,7 @@ function variantFor(families, model, effort) {
       const id = byLevel(f, "")[nearest(effort, efforts(f, ""))]
       if (id) return id
     }
-    return f.models[0].id
+    return defaultModel(f).id
   }
   for (const f of families)
     for (const tier of tiers(f)) {
@@ -219,6 +270,8 @@ function variantFor(families, model, effort) {
       const levels = efforts(f, tier)
       return by[nearest(effort || defaultLevel(f), levels)] || by[levels[0]]
     }
+  if (families !== SNAPSHOT_FAMILIES && !families.some((f) => f.models.some((m) => m.id === model)))
+    return variantFor(SNAPSHOT_FAMILIES, model, effort)
   return model
 }
 
@@ -250,7 +303,7 @@ function listed(families, keep = [], images = {}, free = new Set(), prices = new
   }
   const own = (f, t) => {
     const ids = Object.values(byLevel(f, t))
-    if (!t && f.models.length && !ids.includes(f.models[0].id)) ids.push(f.models[0].id)
+    if (!t && f.models.length && !ids.includes(defaultModel(f).id)) ids.push(defaultModel(f).id)
     return ids
   }
   const out = []
@@ -304,7 +357,7 @@ function familyImages(f, images) {
 // magpie's built-in asks it (devin_images.go): `devin models list` says
 // nothing of images and models.dev doesn't know Devin's own ids, so swe-2
 // was said to take none and agents dropped its images (面条 on magpie's
-// Discord). NO_IMAGES are the ids Devin said take none, as of 2026-10-05;
+// Discord). NO_IMAGES are the ids Devin said take none, as of 2026-11-05;
 // every other id in SNAPSHOT takes them, which is what a list is told
 // before Devin is asked, or when it can't be.
 const NO_IMAGES = new Set([
@@ -313,6 +366,7 @@ const NO_IMAGES = new Set([
   "inkling-none", "inkling-low", "inkling-medium", "inkling-high", "inkling-xhigh", "inkling-max",
   "deepseek-v4-flash-high", "deepseek-v4-flash-max", "deepseek-v4-pro-high", "deepseek-v4-pro-max",
   "nemotron-3-ultra-none", "nemotron-3-ultra-medium", "nemotron-3-ultra-high",
+  "swe-2-flash-medium", "swe-2-flash-high", "swe-2-flash-max",
 ])
 const SNAPSHOT_IMAGES = Object.fromEntries(SNAPSHOT.flatMap(([, , , vs]) => vs.map(([id]) => [id, !NO_IMAGES.has(id)])))
 
@@ -397,8 +451,11 @@ function parsePrices(b) {
 
 // parseConfigFamilies reads the same response as the families `devin
 // models list` makes of it, in its order: each config's label (1), context
-// (18), and model_info (23) with its output (13) and family uid (23); the
-// family's label is its family_metadata's (30) first field. A config that
+// (18), and model_info (23) with its window (4), output (13) and family uid
+// (23); the family's label is its family_metadata's (30) first field. The
+// context is the config's own, else model_info's window: Devin sent both,
+// always the same, until 2026-11, and now sends model_info's alone for
+// all but two of its 319 configs (2026-11-27: swe-2-1's is 262144). A config that
 // names no family is a family of its own under its label, as the CLI makes
 // MODEL_PRIVATE_11 "Claude Haiku 4.5". The aliases are the CLI's own, so
 // they are taken from SNAPSHOT's family of the same id.
@@ -409,6 +466,7 @@ function parseConfigFamilies(b) {
     let uid = ""
     let name = ""
     let context = 0
+    let window = 0
     let output = 0
     let fam = ""
     let famLabel = ""
@@ -419,6 +477,7 @@ function parseConfigFamilies(b) {
       else if (g.num === 23 && g.wire === 2) {
         for (const h of fields(g.data)) {
           if (h.num === 13 && h.wire === 0) output = h.n
+          else if (h.num === 4 && h.wire === 0) window = h.n
           else if (h.num === 23 && h.wire === 2) fam = dec.decode(h.data)
         }
       } else if (g.num === 30 && g.wire === 2) {
@@ -434,7 +493,7 @@ function parseConfigFamilies(b) {
       const known = SNAPSHOT.find(([u]) => u === id)
       fams.set(id, (e = { uid: id, label: famLabel || name || id, aliases: known ? known[2] : [], models: [] }))
     }
-    e.models.push({ id: uid, name: name || uid, context, output })
+    e.models.push(limitsFrom({ id: uid, name: name || uid, context: context || window, output }))
   }
   return [...fams.values()]
 }
@@ -445,10 +504,13 @@ const said = new Map()
 
 // configsFor is what Devin last said of key's account's models
 // ({images, families}, each null until it has said); with wait false, a
-// first ask isn't waited for.
+// first ask isn't waited for. A failed ask keeps what was said before and
+// is asked again after RETRY; its reason is kept (error) and logged once
+// when the asks start failing, so a list or free models that never come
+// say why (usage shows it too).
 async function configsFor(key, server, wait = true) {
   let c = said.get(key)
-  if (!c) said.set(key, (c = { images: null, families: null, free: new Set(), prices: new Map(), at: 0, failed: 0, asking: null }))
+  if (!c) said.set(key, (c = { images: null, families: null, free: new Set(), prices: new Map(), at: 0, failed: 0, error: "", asking: null }))
   const ask = () =>
     (c.asking ??= (async () => {
       try {
@@ -463,9 +525,11 @@ async function configsFor(key, server, wait = true) {
         const images = parseModelConfigs(b)
         if (!images) throw new Error("GetCliModelConfigs: no models")
         const families = parseConfigFamilies(b)
-        Object.assign(c, { images, families: families.length ? families : null, free: parseFree(b), prices: parsePrices(b), at: Date.now(), failed: 0 })
-      } catch {
-        c.failed = Date.now()
+        Object.assign(c, { images, families: families.length ? families : null, free: parseFree(b), prices: parsePrices(b), at: Date.now(), failed: 0, error: "" })
+      } catch (e) {
+        const why = e?.message || String(e)
+        if (!c.error) console.error(`devin: GetCliModelConfigs failed (${why}); ${c.images ? "the last list is kept" : "the free models and the account's own list are unknown"}, asked again every ${RETRY / 1000}s`)
+        Object.assign(c, { failed: Date.now(), error: why })
       } finally {
         c.asking = null
       }
@@ -530,7 +594,8 @@ function configModel(m) {
     temperature: true,
     modalities: { input: image ? ["text", "image"] : ["text"], output: ["text"] },
     limit: { context: m.context, output: m.output },
-    ...(m.efforts.length ? { variants: Object.fromEntries(m.efforts.map((e) => [e, { reasoningEffort: e }])) } : {}),
+    ...(isClaude(m.id) ? { provider: { npm: ANTHROPIC, api: BASE } } : {}),
+    ...(m.efforts.length ? { variants: Object.fromEntries(m.efforts.map((e) => [e, variantOf(m.id, e)])) } : {}),
   }
 }
 
@@ -540,7 +605,7 @@ function runtimeModel(m) {
     id: m.id,
     providerID: ID,
     name: m.name,
-    api: { id: m.id, url: BASE, npm: CHAT },
+    api: { id: m.id, url: BASE, npm: npmOf(m.id) },
     status: "active",
     headers: {},
     options: {},
@@ -556,7 +621,7 @@ function runtimeModel(m) {
       interleaved: false,
     },
     release_date: "",
-    variants: Object.fromEntries(m.efforts.map((e) => [e, { reasoningEffort: e }])),
+    variants: Object.fromEntries(m.efforts.map((e) => [e, variantOf(m.id, e)])),
     // magpie's: a model the account's quota doesn't count
     ...(m.free ? { free: true } : {}),
   }
@@ -564,6 +629,12 @@ function runtimeModel(m) {
 
 // withImages is a list of models with what entries (listed's) say of their
 // images on them; a model they say nothing of is left as it was.
+// fellBack marks a list that isn't the account's own (magpie's plugin
+// host reads Symbol.for("magpie.fellBack"))
+function fellBack(models) {
+  return Object.assign(models, { [Symbol.for("magpie.fellBack")]: true })
+}
+
 function withImages(models, entries) {
   const by = new Map(entries.map((m) => [m.id, m.image]))
   return Object.fromEntries(
@@ -887,17 +958,23 @@ async function exchange(code, verifier, redirect) {
   return { key, webapp: r.devinWebappHost, api: r.devinApiUrl }
 }
 
+// unknownAccount names a credential without revealing it. The same key on
+// the same server keeps its slot, while two unreadable accounts don't both
+// become "Devin" and replace each other in magpie (#931).
+const unknownAccount = (key, server) =>
+  `Devin · ${createHash("sha256").update(server || SERVER).update("\0").update(key).digest("hex").slice(0, 12)}`
+
 // success names a key's account as Devin does when asked with the key
 // (GetUserStatus), or, when Devin can't tell, as the CLI does in a data
 // folder of the plugin's own: never by the CLI alone, which on Windows
 // names its own account whatever key it is given (#17). A key Devin or the
 // CLI says nobody is signed in with fails it; with neither able to tell,
-// the account is just "Devin".
+// a stable fingerprint keeps that credential apart from another (#931).
 async function success(key, server) {
   let who = await whoByKey(key, server)
   if (who === undefined) who = await identity(await homeFor(key, server))
   if (who === null) throw new Error("Devin didn't take the sign-in: nobody is signed in with the token it gave")
-  const metadata = { email: who?.user || "Devin" }
+  const metadata = { email: who?.user || unknownAccount(key, server) }
   if (who?.plan) metadata.plan = who.plan
   const orgId = who?.orgId || who?.teamId
   if (orgId) metadata.orgId = orgId
@@ -1110,6 +1187,55 @@ function frame(msg) {
   return out
 }
 
+// QUIET is how long Devin may send nothing (no reply head, no byte of a
+// reply) before the request is given up as stalled and answered 504, so
+// the agent or the gateway's next account sends it again. Devin, asked and
+// answering, sends frames all through a reply, thinking included: a real
+// GetChatMessage on Claude Opus 5.5 Max and GPT-6 Astra XHigh (11-16) went
+// at most 13s between frames, and its first came 2.5s after the request.
+// A request Devin took and never answered held the agent with keepalives
+// and nothing else, for 10 to 20 minutes, until the user changed the
+// effort or the conversation (wu_chong4136 on X). Only the wait on Devin
+// counts: a reader that is slow to take the next frame is not Devin's.
+let QUIET = 5 * 60_000
+
+// Quiet is the error a request Devin stopped answering ends with.
+class Quiet extends Error {
+  constructor() {
+    super(`Devin sent nothing for ${QUIET >= 60_000 && QUIET % 60_000 === 0 ? QUIET / 60_000 + " minutes" : QUIET + "ms"}; the request was given up so it can be sent again`)
+    this.status = 504
+  }
+}
+
+// quietFetch is fetch with the reply's head waited on for QUIET at most.
+async function quietFetch(url, init = {}) {
+  const ac = new AbortController()
+  const t = setTimeout(() => ac.abort(new Quiet()), QUIET)
+  try {
+    return await fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, ac.signal]) : ac.signal })
+  } catch (e) {
+    if (ac.signal.aborted && !init.signal?.aborted) throw ac.signal.reason
+    throw e
+  } finally {
+    clearTimeout(t)
+  }
+}
+
+// quietRead is reader.read(), given up (and the body cancelled) when
+// nothing comes for QUIET.
+async function quietRead(reader) {
+  let t
+  const quiet = new Promise((_, reject) => (t = setTimeout(() => reject(new Quiet()), QUIET)))
+  try {
+    return await Promise.race([reader.read(), quiet])
+  } catch (e) {
+    if (e instanceof Quiet) reader.cancel(e).catch(() => {})
+    throw e
+  } finally {
+    clearTimeout(t)
+  }
+}
+
 // frames reads a Connect stream: each message, or its end with its JSON.
 async function* frames(body) {
   let buf = new Uint8Array(0)
@@ -1126,7 +1252,7 @@ async function* frames(body) {
         if (flags & 1) data = new Uint8Array(gunzipSync(data))
         yield { end: !!(flags & 2), data }
       }
-      const { value, done } = await reader.read()
+      const { value, done } = await quietRead(reader)
       if (done) {
         if (buf.length) throw new Error("unexpected EOF")
         return
@@ -1137,7 +1263,9 @@ async function* frames(body) {
       buf = next
     }
   } finally {
-    reader.releaseLock()
+    try {
+      reader.releaseLock()
+    } catch {}
   }
 }
 
@@ -1164,12 +1292,20 @@ function joinSplitCalls(msgs) {
     const prev = out.at(-1)
     if (m?.role === "assistant" && prev?.role === "assistant" && prev.tool_calls?.length) {
       const content = [textOf(prev.content), textOf(m.content)].filter(Boolean).join("\n\n")
-      out[out.length - 1] = { ...prev, content, tool_calls: [...prev.tool_calls, ...(m.tool_calls ?? [])] }
+      const reasoning = [reasoningOf(prev), reasoningOf(m)].filter(Boolean).join("\n\n")
+      out[out.length - 1] = { ...prev, content, tool_calls: [...prev.tool_calls, ...(m.tool_calls ?? [])], ...(reasoning ? { reasoning_content: reasoning } : {}) }
       continue
     }
     out.push(m)
   }
   return out
+}
+
+// reasoningOf is an assistant message's reasoning as a chat completion
+// carries it: reasoning_content, or reasoning as some clients name it.
+function reasoningOf(m) {
+  for (const v of [m?.reasoning_content, m?.reasoning]) if (typeof v === "string" && v) return v
+  return ""
 }
 
 // effortOf is the effort a request names, as magpie reads it.
@@ -1284,6 +1420,50 @@ function foldRoot(root, ps, depth) {
 }
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v)
+
+// describedTool is a tool with its parameters' descriptions moved out of
+// its schema and into its own description, which goes to
+// <tool_descriptions>. Devin answers "Unable to process request due to an
+// MCP configuration issue" (permission_denied) to a schema carrying some
+// agents' own words in its descriptions, however the tool is named:
+// Cursor's Read, Grep, Glob, WebSearch, ReadLints and EditNotebook were each
+// refused alone, and went through with the same schema bare. The model
+// still reads every word, under the tool's entry; the schema keeps its
+// shape. Only schema keywords are walked: a parameter named description, or
+// an enum, default or example holding one, stays. A tool with nothing to
+// move is returned as it came; the caller's own is never changed.
+function describedTool(t) {
+  const notes = []
+  const schema = bareSchema(t.schema, "", notes, 0)
+  if (!notes.length) return t
+  const lines = [...new Set(notes.map(([at, words]) => (at ? `- ${at}: ` : "") + words.trim().replace(/\n/g, "\n  ")))]
+  return { ...t, schema, description: joinNonEmpty(t.description.trim(), "Parameters:\n" + lines.join("\n")) }
+}
+
+// the keywords whose value is a schema, a list of them, or a map of them by
+// name: nothing else in a schema is walked
+const ONE_SCHEMA = ["items", "additionalProperties", "additionalItems", "contains", "not", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"]
+const SCHEMA_LIST = ["anyOf", "oneOf", "allOf", "prefixItems"]
+const SCHEMA_MAP = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]
+
+function bareSchema(s, at, notes, depth) {
+  if (!isObj(s) || depth > 32) return s
+  const out = {}
+  for (const [k, v] of Object.entries(s)) {
+    if (k === "description" && typeof v === "string") {
+      if (v.trim()) notes.push([at, v])
+    } else if (SCHEMA_MAP.includes(k) && isObj(v)) {
+      out[k] = Object.fromEntries(
+        Object.entries(v).map(([name, sub]) => [name, bareSchema(sub, k === "properties" ? (at ? `${at}.${name}` : name) : `${k}.${name}`, notes, depth + 1)]),
+      )
+    } else if (SCHEMA_LIST.includes(k) && Array.isArray(v)) {
+      out[k] = v.map((sub) => bareSchema(sub, k === "prefixItems" ? `${at}[]` : at, notes, depth + 1))
+    } else if (ONE_SCHEMA.includes(k)) {
+      out[k] = Array.isArray(v) ? v.map((sub) => bareSchema(sub, `${at}[]`, notes, depth + 1)) : bareSchema(v, k === "items" ? `${at}[]` : at, notes, depth + 1)
+    } else out[k] = v
+  }
+  return out
+}
 
 // geminiSchema is a tool's parameters as Devin's Gemini models take them.
 // Devin answers "There is an issue with this request, please try a
@@ -1403,7 +1583,22 @@ function inlineImage(p) {
   if (p?.type !== "image_url") return null
   const u = typeof p.image_url === "string" ? p.image_url : p.image_url?.url ?? ""
   const d = /^data:([^,]*),(.*)$/s.exec(u)
-  return d && d[2] ? { data: d[2], type: d[1].replace(/;base64$/, "") || "image/png" } : null
+  return d && d[2] ? { data: d[2], type: imageType(d[2], d[1].replace(/;base64$/, "") || "image/png") } : null
+}
+
+// imageType is the type an image's bytes (base64) are, by their first
+// bytes, else the type it was said to be. Devin answers "There is an issue
+// with this request, please try a different model" (invalid_argument) to
+// a PNG said to be a JPEG or a WebP, on every Claude model, and the
+// picture stays in the conversation, so every turn after fails the same:
+// a tool that names a screenshot by its file's extension is enough.
+function imageType(data, said) {
+  const b = Buffer.from(String(data).slice(0, 24), "base64")
+  if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png"
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg"
+  if (b.length >= 6 && b.toString("latin1", 0, 4) === "GIF8") return "image/gif"
+  if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp"
+  return said
 }
 
 // A chat's tool message holds text alone, so magpie's gateway (buildChat's
@@ -1424,7 +1619,8 @@ function noted(text) {
 
 // build is the GetChatMessage request for a chat completion, to the model
 // uid.
-function build(chat, uid, key) {
+function build(chat, uid, key, opts = {}) {
+  const claude = isClaude(uid)
   const msgs = []
   let pending = [] // calls the last reply made, not yet answered
   const answer = () => {
@@ -1461,7 +1657,19 @@ function build(chat, uid, key) {
       const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.filter((p) => p?.type === "text" && p.text).map((p) => p.text).join("\n\n") : ""
       if (!text && !calls.length) continue // a turn that only thought, or failed
       answer()
-      msgs.push({ role: ASSISTANT, text, calls })
+      // the reply's reasoning goes back as its thinking (11), unsigned, to
+      // a model that isn't Claude: swe-2 stops thinking on a tool loop's
+      // later turns when the turns before carry none (plugins#703). A chat
+      // completion has no field for a signature, and Claude's thinking
+      // goes back only signed (plugins#665), so Claude gets none, as before.
+      const reasoning = claude ? "" : reasoningOf(m)
+      // a Gemini reply goes back with its thought signature, as the
+      // devin CLI sends it: the one its first call carries in the
+      // client's history (extra_content.google), else the one kept here
+      // (thoughts)
+      const signed = opts.unsigned ? null : (carriedThought(uid, m.tool_calls, calls) ?? thoughtFor(uid, calls, text))
+      const thinking = signed ? { text: reasoning, ...signed } : reasoning ? { text: reasoning } : null
+      msgs.push({ role: ASSISTANT, text, calls, ...(thinking ? { thinking } : {}) })
       // a copy: answering a call takes it off pending, never off the
       // reply that made it, which goes to Devin with every call it made
       pending = [...calls]
@@ -1504,7 +1712,9 @@ function build(chat, uid, key) {
       }
     }
     settleResults()
-    const text = texts.join("\n\n")
+    // words that are only white space are none: Devin turns a user prompt
+    // of them away (invalid_argument), as it does an empty one
+    const text = texts.join("\n\n").trim() ? texts.join("\n\n") : ""
     if (!text && !images.length) continue
     answer()
     msgs.push({ role: USER, text, images })
@@ -1525,7 +1735,7 @@ function build(chat, uid, key) {
   // describe themselves, and the same words in a message go through
   let tools = (chat.tools ?? [])
     .filter((t) => (!t?.type || t.type === "function") && t.function?.name)
-    .map((t) => ({ name: t.function.name, description: t.function.description ?? "", schema: objectRoot(t.function.parameters) }))
+    .map((t) => describedTool({ name: t.function.name, description: t.function.description ?? "", schema: objectRoot(t.function.parameters) }))
   if (chat.tool_choice === "none") tools = []
   if (/gemini/i.test(uid)) tools = tools.map((t) => ({ ...t, schema: geminiSchema(t.schema) }))
   const instructions = joinNonEmpty(system.join("\n\n"), toolDescriptions(tools))
@@ -1537,40 +1747,190 @@ function build(chat, uid, key) {
     }
     msgs[at].text = joinNonEmpty(instructions, msgs[at].text)
   }
+  return encodeRequest(msgs, tools, { max: chat.max_completion_tokens || chat.max_tokens, temperature: chat.temperature, top_p: chat.top_p }, uid, key)
+}
 
-  const out = new PB().bytes(1, metadata(key))
-  for (const m of msgs) out.bytes(3, encodeMsg(m))
-  out.varint(7, 5)
-  const max = chat.max_completion_tokens || chat.max_tokens || 128000 // the server holds it to the model's own
+// encodeRequest is the GetChatMessage request of msgs, with tools offered
+// and the sampling asked, to the model uid. Its cache keepalive ping
+// (keepalivePing) is the same request, byte for byte, with one more user
+// prompt, "continue", and max_tokens 1, as the devin CLI pings
+// (plugins#592): each prompt is encoded once, so both carry the same bytes.
+function encodeRequest(msgs, tools, chat, uid, key) {
+  const head = metadata(key).done()
+  const prompts = msgs.map(encodeMsg)
   // Devin answers "an internal error occurred" to a temperature or top_p of
   // exactly 0 (on every model: its Claude ones and swe-2), where 1e-6 goes
   // through; a 0 is sent as the smallest step above it, as near greedy
   const above0 = (v) => (v === 0 ? 1e-6 : v)
   const temp = above0(typeof chat.temperature === "number" ? chat.temperature : 1)
   const topP = above0(typeof chat.top_p === "number" ? chat.top_p : 0.95)
-  out.bytes(8, new PB().varint(1, 1).varint(2, max).varint(3, 400).double(5, temp).varint(7, 40).double(8, topP))
+  const sampling = (max) => new PB().varint(1, 1).varint(2, max).varint(3, 400).double(5, temp).varint(7, 40).double(8, topP)
 
   // the caller's tools, and any the conversation used that it no longer
   // offers
   const offered = new Set()
+  const toolParts = []
   const tool = (name, desc, schema) => {
     if (!schema || typeof schema !== "object") schema = { type: "object", properties: {} }
     offered.add(name)
-    out.bytes(10, new PB().str(1, name).str(2, desc || name).bytes(3, JSON.stringify(schema)))
+    toolParts.push(new PB().str(1, name).str(2, desc || name).bytes(3, JSON.stringify(schema)).done())
   }
   for (const t of tools) tool(t.name, t.description ? `Described under <tool name="${t.name}"> in <tool_descriptions>, in the instructions.` : "", t.schema)
   for (const m of msgs) for (const c of m.calls ?? []) if (!offered.has(c.name)) tool(c.name, "Tool")
-  return out.str(21, uid).done()
+
+  const assemble = (more, max) => {
+    const out = new PB().bytes(1, head)
+    for (const p of [...prompts, ...more]) out.bytes(3, p)
+    out.varint(7, 5)
+    out.bytes(8, sampling(max))
+    for (const t of toolParts) out.bytes(10, t)
+    return out.str(21, uid).done()
+  }
+  const bytes = assemble([], chat.max || 128000) // the server holds max to the model's own
+  pingOf.set(bytes, () => assemble([encodeMsg({ role: USER, text: "continue" })], 1))
+  // what comes after the last cache mark, which no cache holds and every
+  // keepalive ping would send again (plugins#1727); undefined when nothing
+  // is marked, where a model's own caching may hold any of it
+  const last = msgs.findLastIndex((m) => m.cache)
+  sentOf.set(bytes, { signed: msgs.some((m) => m.thinking?.signature), tokens: estimate(msgs, toolParts), unmarked: last < 0 ? undefined : estimate(msgs.slice(last + 1), []) })
+  return bytes
 }
+
+// sentOf is what each request carried that its failure is read by: any
+// signed thinking, and about how many tokens its prompt is (estimate),
+// and how many of them come after its last cache mark (unmarked)
+const sentOf = new WeakMap()
+
+// estimate is about how many tokens msgs and the tools offered come to,
+// a token counted as four bytes of text and an image as 1,600 tokens (a
+// picture's base64 is no measure of its tokens): text runs under four
+// bytes a token, code nearer three (Devin counted 991,278 tokens of
+// 2,350,000 bytes of Go), so this is low, never high, and it is read
+// against half the window (TOO_LONG_AT).
+function estimate(msgs, toolParts) {
+  let bytes = 0
+  let images = 0
+  for (const m of msgs) {
+    bytes += Buffer.byteLength(m.text ?? "") + Buffer.byteLength(m.thinking?.text ?? "")
+    for (const c of m.calls ?? []) bytes += Buffer.byteLength(c.name ?? "") + Buffer.byteLength(c.args ?? "")
+    images += m.images?.length ?? 0
+  }
+  for (const t of toolParts) bytes += t.length
+  return Math.ceil(bytes / 4) + images * 1600
+}
+
+// pingOf is each request's keepalive ping, made when one is first sent
+const pingOf = new WeakMap()
+const keepalivePing = (bytes) => pingOf.get(bytes)?.()
 
 function encodeMsg(m) {
   const b = new PB().str(1, randomUUID()).varint(2, m.role)
   if (m.text) b.str(3, m.text)
   for (const c of m.calls ?? []) b.bytes(6, new PB().str(1, c.id ?? "").str(2, c.name ?? "").bytes(3, c.args))
   if (m.callID) b.str(7, m.callID)
+  // prompt_cache_options {type: EPHEMERAL}, as the devin CLI marks its
+  // own: where the client put cache_control (#566)
+  if (m.cache) b.bytes(8, new PB().varint(1, 1))
   for (const p of m.images ?? []) b.bytes(10, new PB().str(1, p.data).str(2, p.type))
+  // the thinking the reply had, sent back as Devin wrote it: thinking
+  // (11), and Claude's signature (12) and signature_type (18) when it was
+  // signed (plugins#665). Another model's thinking has no signature and
+  // goes back as its text alone (plugins#703); which thinking reaches
+  // here is the builders' to say.
+  if (m.thinking?.text) b.str(11, m.thinking.text)
+  if (m.thinking?.signature) {
+    b.str(12, m.thinking.signature)
+    if (m.thinking.type) b.str(18, m.thinking.type)
+    if (m.thinking.model) b.str(22, m.thinking.model)
+  }
   return b.done()
 }
+
+// sigTypes is each thinking signature's type (delta_signature_type) as
+// Devin said it, by the signature, for the next request's thinking: a
+// Messages thinking block has no field for it. The most recent are kept;
+// one not kept is Anthropic's, which is what Devin says for Claude's.
+const sigTypes = new Map()
+const SIG_TYPES_KEPT = 512
+function rememberSigType(signature, type) {
+  if (!signature || !type) return
+  sigTypes.delete(signature)
+  sigTypes.set(signature, type)
+  if (sigTypes.size > SIG_TYPES_KEPT) sigTypes.delete(sigTypes.keys().next().value)
+}
+const sigTypeOf = (signature) => sigTypes.get(signature) ?? "anthropic"
+
+// thoughts is each Gemini reply's thought signature, by the reply's tool
+// call ids (or, for a reply that made none, its text), for the request
+// that sends the reply back. The devin CLI sends a Gemini reply back with
+// its signature (12), its type "gemini" (18) and the model that wrote it
+// (22); without them Devin's Gemini models, deep in a tool loop, answer
+// with usage and nothing else (X, gemini-4-hydrogen in dsh). A chat
+// completion's reply carries it too, on its first call's extra_content
+// (geminiExtra), which the client's history brings back (carriedThought)
+// after a restart or a step another provider answered (plugins#1769).
+// A Messages tool_use and a reply of words alone have no field for it, so
+// it is kept here, as sigTypes are; the most recent are kept.
+const thoughts = new Map()
+const THOUGHTS_KEPT = 4096
+const isGemini = (uid) => /gemini/i.test(String(uid ?? ""))
+const textKey = (text) => "text:" + createHash("sha256").update(String(text).replace(/\s+/g, "")).digest("base64url")
+function rememberThought({ calls, text }, thought) {
+  const keys = calls.length ? calls : text ? [textKey(text)] : []
+  for (const k of keys) {
+    thoughts.delete(k)
+    thoughts.set(k, thought)
+    if (thoughts.size > THOUGHTS_KEPT) thoughts.delete(thoughts.keys().next().value)
+  }
+}
+// thoughtFor is the signature kept for a reply sent back with these calls
+// (Devin's ids) and text, to a Gemini model; null for none.
+function thoughtFor(uid, calls, text) {
+  if (!isGemini(uid)) return null
+  for (const c of calls) {
+    const t = thoughts.get(c.id)
+    if (t) return t
+  }
+  return (!calls.length && text && thoughts.get(textKey(text))) || null
+}
+
+// SKIP_SIGNATURE is what Google documents for a call it didn't sign
+// ("skip_thought_signature_validator"), which a gateway in front of
+// Gemini puts on such a call: no signature of Devin's.
+const SKIP_SIGNATURE = "skip_thought_signature_validator"
+
+// carriedThought is the thought signature a chat completion's assistant
+// message carries back on its calls (toolCalls, as the client sent them),
+// in Gemini's OpenAI-compatible place, extra_content.google, as the
+// plugin gave it (geminiExtra), for a request to a Gemini model; null
+// for none. Gemini signs a step's first call, so the first call that has
+// one is read. The model that wrote it (22) is the one the plugin noted
+// with it (thoughts, by the same calls and signature), and the request's
+// own model when it noted none: a fresh process, or a client's history
+// from another magpie.
+function carriedThought(uid, toolCalls, calls) {
+  if (!isGemini(uid) || !Array.isArray(toolCalls)) return null
+  for (const c of toolCalls) {
+    const signature = c?.extra_content?.google?.thought_signature
+    if (typeof signature !== "string" || !signature || signature === SKIP_SIGNATURE) continue
+    let model = uid
+    for (const k of calls) {
+      const t = thoughts.get(k.id)
+      if (t?.signature === signature && t.model) {
+        model = t.model
+        break
+      }
+    }
+    return { signature, type: "gemini", model }
+  }
+  return null
+}
+
+// geminiExtra is the extra_content a Gemini step's first call goes to the
+// client with, carrying the step's thought signature as Google's
+// OpenAI-compatible API gives it; null when the reply's signature isn't a
+// Gemini model's (uid) of type "gemini".
+const geminiExtra = (uid, signature, type) => (signature && isGemini(uid) && (type || "gemini") === "gemini" ? { google: { thought_signature: signature } } : null)
 
 // ---- the reply -----------------------------------------------------------------------
 
@@ -1578,6 +1938,9 @@ function encodeMsg(m) {
 // nothing (Go's http.StatusText).
 const statusText = (s) =>
   ({ 413: "Request Entity Too Large", 414: "Request URI Too Long", 416: "Requested Range Not Satisfiable", 418: "I'm a teapot", 509: "" })[s] ?? STATUS_CODES[s] ?? ""
+
+// QUOTA_WORDS are words a usage limit is said in
+const QUOTA_WORDS = /quota|limit|usage|credit|exceed|exhaust|balance/
 
 // failure is the status and message for a Connect error: {"code",
 // "message"}, or at a stream's end {"error": {"code", "message"}}.
@@ -1593,13 +1956,21 @@ function failure(status, text) {
   msg ||= statusText(status) || `HTTP ${status}`
   const low = msg.toLowerCase()
   if (code === "unauthenticated") return { status: 401, message: msg + " — sign in to Devin again" }
+  // resource_exhausted is also Connect's code for a request bigger than
+  // Devin takes, worded "an internal error occurred" (#1864: every request
+  // to a GPT model of 32 MiB or more): not the account's usage, so no
+  // account rests for it. roundtrip tells a large one as too large.
+  if (code === "resource_exhausted" && low.includes("internal error") && !QUOTA_WORDS.test(low)) return { status: 502, message: msg, code }
   if (code === "resource_exhausted" || low.includes("quota") || low.includes("rate limit")) return { status: 429, message: "usage limit reached: " + msg }
   // Devin turns away some system prompts outright; sent again, the same
   // one is turned away again
   if (low.includes("content policy")) return { status: 400, message: msg }
+  // permission_denied for the request's tools, not the account: the same
+  // tools are refused again on every account (describedTool)
+  if (low.includes("mcp configuration issue")) return { status: 400, message: msg }
   if (low.includes("too long") || low.includes("context length") || low.includes("too many tokens"))
     return { status: 400, message: "input is too long for the model's context: " + msg }
-  if (code === "invalid_argument") return { status: 400, message: msg }
+  if (code === "invalid_argument") return { status: 400, message: msg, code }
   if (code === "unavailable") return { status: 503, message: msg }
   if (code) return { status: 502, message: msg }
   return { status, message: msg }
@@ -1608,17 +1979,19 @@ function failure(status, text) {
 // events turns the reply's frames into chat completion pieces: text,
 // reasoning, each tool call opened with its id and name, its arguments in
 // pieces after, then the finish with the usage.
-async function* events(it) {
+async function* events(it, uid = "") {
   let tools = -1
   let stop = 0
   let said = 0
+  // a Gemini reply's thought signature, to go back with it (thoughts)
+  const own = { calls: [], text: "", signature: "", type: "" }
   const usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 }
   for (;;) {
     let r
     try {
       r = await it.next()
     } catch (e) {
-      yield { error: { status: 502, message: "the reply broke off: " + e.message } }
+      yield { error: { status: e instanceof Quiet ? 504 : 502, message: "the reply broke off: " + e.message } }
       return
     }
     if (r.done) break
@@ -1634,10 +2007,23 @@ async function* events(it) {
     for (const x of fields(f.data)) {
       if (x.num === 3 && x.wire === 2 && x.data.length) {
         said += x.data.length
-        yield { text: dec.decode(x.data) }
+        const text = dec.decode(x.data)
+        own.text += text
+        yield { text }
       } else if (x.num === 9 && x.wire === 2 && x.data.length) {
         said += x.data.length
         yield { reasoning: dec.decode(x.data) }
+      } else if (x.num === 10 && x.wire === 2 && x.data.length) {
+        // delta_signature: the thinking's signature, Claude's opaque state
+        // to continue it from (plugins#665); no words of the reply
+        const signature = dec.decode(x.data)
+        own.signature += signature
+        yield { signature }
+      } else if (x.num === 21 && x.wire === 2 && x.data.length) {
+        // delta_signature_type: whose signature it is ("anthropic")
+        const signatureType = dec.decode(x.data)
+        own.type = signatureType
+        yield { signatureType }
       } else if (x.num === 6 && x.wire === 2) {
         let id = ""
         let name = ""
@@ -1649,7 +2035,9 @@ async function* events(it) {
         }
         if (name) {
           tools++
-          yield { tool: { index: tools, id: id ? outID(id) : "call_" + randomBytes(12).toString("hex"), name } }
+          const tool = { index: tools, id: id ? outID(id) : "call_" + randomBytes(12).toString("hex"), name }
+          own.calls.push(inID(tool.id))
+          yield { tool }
         }
         if (args && tools >= 0) yield { args: { index: tools, text: args } }
       } else if (x.num === 5 && x.wire === 0) stop = x.n
@@ -1668,6 +2056,8 @@ async function* events(it) {
     yield { error: { status: 502, message: "an empty reply (Devin returned no text, reasoning or tool call)" } }
     return
   }
+  if (own.signature && isGemini(uid) && (own.type || "gemini") === "gemini")
+    rememberThought(own, { signature: own.signature, type: own.type || "gemini", model: uid })
   if (!usage.output) usage.output = Math.floor((said + 3) / 4)
   const prompt = usage.input + usage.cacheRead + usage.cacheWrite
   yield {
@@ -1678,6 +2068,7 @@ async function* events(it) {
       total_tokens: prompt + usage.output,
       prompt_tokens_details: { cached_tokens: usage.cacheRead, cache_write_tokens: usage.cacheWrite },
     },
+    tokens: usage,
   }
 }
 
@@ -1696,25 +2087,61 @@ async function* prepend(first, rest) {
   yield* rest
 }
 
-// complete answers a chat completion through GetChatMessage.
-async function complete({ key, server, families }, chat, signal) {
-  const uid = variantFor(families, chat.model, effortOf(chat.reasoning_effort))
-  const body = frame(build(chat, uid, key))
+// roundtrip sends a chat to GetChatMessage and answers with its event
+// iterator, or an error ({status, message}).
+// A wire is how a request is read: chat completions' or Messages'.
+const CHAT_WIRE = { effort: (chat) => effortOf(chat.reasoning_effort), build }
+const MESSAGES = { effort: anthropicEffort, build: buildMessages }
+
+// rpcHeaders are a GetChatMessage's headers for a framed body.
+const rpcHeaders = (key, body) => ({ "Content-Type": "application/connect+proto", "Connect-Protocol-Version": "1", ...(body[0] & 1 ? { "Connect-Content-Encoding": "gzip" } : {}), Authorization: "Basic " + key })
+
+// keep, when given, is the conversation's cache keepalive (keepaliveFor):
+// once the reply has finished, its pings are scheduled.
+//
+// Devin answers "There is an issue with this request, please try a
+// different model" (invalid_argument) to a conversation past the model's
+// window and to a thinking signature it didn't give (another vendor's
+// Claude, or one a client changed), alike. Either stays in the
+// conversation, so every turn after fails the same while a new session
+// works (a1pha1nthefog on X). A request with signed thinking that is
+// turned away is sent again once with no signature, its Claude thinking
+// left out, as Anthropic takes a past turn's; one still turned away at
+// half the model's window or more (TOO_LONG_AT) is told as too long, so
+// the agent compacts the conversation rather than stopping.
+async function roundtrip({ key, server, families, keep }, chat, signal, wire = CHAT_WIRE) {
+  const uid = variantFor(families, chat.model, wire.effort(chat))
+  let msg = wire.build(chat, uid, key)
+  let r = await askOnce(key, server, msg, signal, uid)
+  if (r.code === "invalid_argument" && sentOf.get(msg)?.signed && !signal?.aborted) {
+    msg = wire.build(chat, uid, key, { unsigned: true })
+    r = await askOnce(key, server, msg, signal, uid)
+  }
+  if (r.code === "invalid_argument") r = tooLongFor(r, sentOf.get(msg)?.tokens ?? 0, windowOf(families, uid), uid)
+  if (r.code === "resource_exhausted") r = tooLargeFor(r, msg.length)
+  if (!r.it) return r
+  return { it: keep ? keptAfter(r.it, keep, { key, server, msg, sentAt: r.sentAt }) : r.it, uid }
+}
+
+// askOnce sends one GetChatMessage, msg, and answers with its event iterator
+// and when it was sent, or an error ({status, message, code}).
+async function askOnce(key, server, msg, signal, uid) {
+  const body = frame(msg)
+  // when Devin was asked, which its cache's 5 minutes run from: the pings
+  // are timed from it, not from the reply's end (plugins#626)
+  const sentAt = now()
   let res
   try {
-    res = await fetch(server + CHAT_RPC, {
+    res = await quietFetch(server + CHAT_RPC, {
       method: "POST",
-      headers: { "Content-Type": "application/connect+proto", "Connect-Protocol-Version": "1", ...(body[0] & 1 ? { "Connect-Content-Encoding": "gzip" } : {}), Authorization: "Basic " + key },
+      headers: rpcHeaders(key, body),
       body,
       signal,
     })
   } catch (e) {
-    return errorResponse({ status: 502, message: e.message })
+    return { status: e instanceof Quiet ? 504 : 502, message: e.message }
   }
-  if (!res.ok) {
-    const e = failure(res.status, (await res.text()).slice(0, 1 << 20))
-    return errorResponse(e)
-  }
+  if (!res.ok) return failure(res.status, (await res.text()).slice(0, 1 << 20))
   // an error comes as the stream's end, before anything else: read that
   // far so it is answered with its own status
   const fr = frames(res.body)
@@ -1722,22 +2149,62 @@ async function complete({ key, server, families }, chat, signal) {
   try {
     first = await fr.next()
   } catch (e) {
-    return errorResponse({ status: 502, message: "the reply broke off: " + e.message })
+    return { status: e instanceof Quiet ? 504 : 502, message: "the reply broke off: " + e.message }
   }
-  if (first.done) return errorResponse({ status: 502, message: "the reply broke off: EOF" })
+  if (first.done) return { status: 502, message: "the reply broke off: EOF" }
   if (first.value.end) {
     const e = failure(200, dec.decode(first.value.data))
-    return errorResponse(e.status < 300 ? { status: 502, message: "an empty reply" } : e)
+    return e.status < 300 ? { status: 502, message: "an empty reply" } : e
   }
   // 先等到实际内容或错误，才能让网关在空回复时切换渠道。
-  const source = events(prepend(first.value, fr))
+  const source = events(prepend(first.value, fr), uid)
   const head = await source.next()
-  if (head.done) return errorResponse({ status: 502, message: "an empty reply" })
+  if (head.done) return { status: 502, message: "an empty reply" }
   if (head.value.error) {
     await fr.return?.()
-    return errorResponse(head.value.error)
+    return head.value.error
   }
-  const it = prepend(head.value, source)
+  return { it: prepend(head.value, source), sentAt }
+}
+
+// TOO_LONG_AT is how much of a model's window a request Devin turns away
+// (invalid_argument) must be estimated at to be told as too long: the
+// estimate runs low (estimate), and Devin says nothing of length.
+const TOO_LONG_AT = 0.5
+
+// tooLongFor is e, a request turned away, as too long for the model's
+// window when it was estimated at TOO_LONG_AT of it or more; e otherwise.
+function tooLongFor(e, tokens, window, uid) {
+  if (!window || tokens < window * TOO_LONG_AT) return e
+  return { status: 400, message: `input is too long for the model's context: about ${tokens} tokens or more, for ${uid}'s window of ${window} (Devin answered: ${e.message})` }
+}
+
+// TOO_LARGE_AT is how large a request (GetChatMessage, before gzip) Devin
+// answers resource_exhausted "an internal error occurred" (failure) must be
+// to be told as too large: 413, which the agent can compact for and magpie
+// takes as this member's byte cap, not the account's. Devin turned away
+// every one of 32 MiB or more to its GPT models and served those under
+// (#1864, from a deployment's ledgers); the request is a little smaller
+// than the client's JSON, so the line is well below that.
+const TOO_LARGE_AT = 16 << 20
+
+function tooLargeFor(e, bytes) {
+  if (e.status !== 502 || bytes < TOO_LARGE_AT) return e
+  return { status: 413, message: `the request is too large for Devin: ${(bytes / (1 << 20)).toFixed(1)} MiB (Devin answered: ${e.message})` }
+}
+
+// windowOf is the context window of the model uid, from the account's
+// list or else the snapshot's; 0 when neither says.
+function windowOf(families, uid) {
+  for (const fs of [families, SNAPSHOT_FAMILIES]) for (const f of fs ?? []) for (const m of f.models ?? []) if (m.id === uid && m.context) return m.context
+  return 0
+}
+
+// complete answers a chat completion through GetChatMessage.
+async function complete({ key, server, families, keep }, chat, signal) {
+  const rt = await roundtrip({ key, server, families, keep }, chat, signal)
+  if (!rt.it) return errorResponse(rt)
+  const it = rt.it
   const id = "chatcmpl-" + randomBytes(12).toString("hex")
   const created = Math.floor(Date.now() / 1000)
 
@@ -1747,21 +2214,53 @@ async function complete({ key, server, families }, chat, signal) {
     const calls = []
     let stop = "stop"
     let usage
+    let signature = ""
+    let signatureType = ""
     for await (const e of it) {
       if (e.error) return errorResponse(e.error)
       if (e.text) msg.content += e.text
       if (e.reasoning) reasoning += e.reasoning
+      if (e.signature) signature += e.signature
+      if (e.signatureType) signatureType = e.signatureType
       if (e.tool) calls.push({ id: e.tool.id, type: "function", function: { name: e.tool.name, arguments: "" } })
       if (e.args) calls[e.args.index].function.arguments += e.args.text
       if (e.stop) [stop, usage] = [e.stop, e.usage]
     }
     if (reasoning) msg.reasoning_content = reasoning
+    // a Gemini step's thought signature rides on its first call, where
+    // Google's OpenAI-compatible API gives it (plugins#1769)
+    const extra = calls.length ? geminiExtra(rt.uid, signature, signatureType) : null
+    if (extra) calls[0].extra_content = extra
     if (calls.length) msg.tool_calls = calls
     return Response.json({ id, object: "chat.completion", created, model: chat.model, choices: [{ index: 0, message: msg, finish_reason: stop }], usage }, { headers: { "X-Magpie-Sign-In": "kept" } })
   }
 
   const chunk = (delta, finish_reason = null, extra = {}) =>
     enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: chat.model, choices: [{ index: 0, delta, finish_reason }], ...extra })}\n\n`)
+  // send gives the client one event; extra is the extra_content of a
+  // call it opens
+  const send = (ctl, e, extra = null) => {
+    if (e.text) ctl.enqueue(chunk({ content: e.text }))
+    else if (e.reasoning) ctl.enqueue(chunk({ reasoning_content: e.reasoning }))
+    else if (e.tool) ctl.enqueue(chunk({ tool_calls: [{ index: e.tool.index, id: e.tool.id, type: "function", function: { name: e.tool.name, arguments: "" }, ...(extra ? { extra_content: extra } : {}) }] }))
+    else if (e.args) ctl.enqueue(chunk({ tool_calls: [{ index: e.args.index, function: { arguments: e.args.text } }] }))
+    else if (e.stop) ctl.enqueue(chunk({}, e.stop, { usage: e.usage }))
+    else if (e.error) {
+      ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: e.error.message, code: e.error.status } })}\n\n`))
+      ctl.close()
+    }
+  }
+  // A Gemini step's thought signature goes on the delta that opens its
+  // first call, as Google's OpenAI-compatible API gives it, and the one
+  // place magpie's gateway reads it from (plugins#1769). Devin gives it
+  // after the call (testdata/gemini-tool-reply.bin), so a Gemini reply's
+  // first call, and what comes after it, waits until the signature is
+  // whole: the next event that isn't part of it, or the reply's end.
+  const gemini = isGemini(rt.uid)
+  let signature = ""
+  let signatureType = ""
+  let held = null // a Gemini step's first call and what came after it
+  let signing = false // the signature began coming while held
   let began = false
   const stream = new ReadableStream({
     async pull(ctl) {
@@ -1769,19 +2268,377 @@ async function complete({ key, server, families }, chat, signal) {
         began = true
         ctl.enqueue(chunk({ role: "assistant", content: "" }))
       }
-      const r = await it.next()
-      if (r.done) {
-        ctl.enqueue(enc.encode("data: [DONE]\n\n"))
-        return ctl.close()
+      // a pull that sends nothing isn't pulled again: what a chat
+      // completion has no field of its own for (a thinking signature) is
+      // passed over, or held for the call it goes on
+      for (;;) {
+        const r = await it.next()
+        const e = r.done ? null : r.value
+        if (e && (e.signature || e.signatureType)) {
+          if (e.signature) {
+            signature += e.signature
+            if (held) signing = true
+          }
+          if (e.signatureType) signatureType = e.signatureType
+          continue
+        }
+        if (held) {
+          if (e && !signing && !e.stop && !e.error) {
+            held.push(e)
+            continue
+          }
+          const [first, ...rest] = held
+          held = null
+          send(ctl, first, geminiExtra(rt.uid, signature, signatureType))
+          for (const q of rest) send(ctl, q)
+        }
+        if (!e) {
+          ctl.enqueue(enc.encode("data: [DONE]\n\n"))
+          return ctl.close()
+        }
+        if (gemini && e.tool?.index === 0) {
+          const extra = geminiExtra(rt.uid, signature, signatureType)
+          if (!extra) {
+            held = [e]
+            continue
+          }
+          return send(ctl, e, extra)
+        }
+        return send(ctl, e)
+      }
+    },
+    cancel() {
+      it.return?.()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Magpie-Sign-In": "kept" } })
+}
+
+// ---- Anthropic's Messages, for the Claude models ------------------------------------
+
+// Claude Code's billing line, a system block of its own whose cch changes
+// every turn: Devin would read it as the prompt's first words, and no
+// turn's prefix would be the last's
+const BILLING_LINE = /^x-anthropic-billing-header:(\s*[A-Za-z_]+=[^;\s]*;)*\s*(\n|$)/
+
+// marked says whether the client asked for the cache to end at a block.
+const marked = (b) => !!(b && typeof b === "object" && b.cache_control && typeof b.cache_control === "object")
+
+// anthropicImage is an image block as Devin takes an image, or null for
+// one that carries no bytes (Devin takes no URL).
+function anthropicImage(b) {
+  const s = b?.type === "image" ? b.source : null
+  if (s?.type !== "base64" || !s.data) return null
+  return { data: s.data, type: imageType(s.data, s.media_type || "image/png") }
+}
+
+// anthropicEffort is the effort a Messages request asks for, as magpie
+// reads it: output_config's, else the thinking budget's; none with the
+// thinking turned off.
+function anthropicEffort(req) {
+  const t = req.thinking?.type
+  if (t === "disabled") return ""
+  if (req.output_config?.effort) return effortOf(req.output_config.effort)
+  if (t !== "enabled" && t !== "adaptive") return ""
+  const n = Number(req.thinking?.budget_tokens) || 0
+  return n <= 0 ? "" : n <= 4096 ? "low" : n <= 12000 ? "medium" : n <= 24000 ? "high" : "xhigh"
+}
+
+// buildMessages is the GetChatMessage request for a Messages request, to
+// the model uid. Each of the client's blocks is a ChatMessagePrompt of its
+// own, in order, and one the client marked with cache_control carries
+// prompt_cache_options: Devin's cache ends only where a prompt says so,
+// and only at a prompt's end, so a block joined to others lost its mark
+// (#566). Every boundary is kept, not only the marked ones: a mark moves
+// forward as the history grows, and the prompts it passed must stay as
+// they were sent for the cache to be read (yetone/magpie#3835).
+function buildMessages(req, uid, key, opts = {}) {
+  const claude = isClaude(uid)
+  // Messages alternate roles; a client that sends two of one role in a row
+  // means one turn
+  const turns = []
+  for (const m of req.messages ?? []) {
+    if (m?.role !== "user" && m?.role !== "assistant" && m?.role !== "system") continue
+    const blocks = typeof m.content === "string" ? (m.content ? [{ type: "text", text: m.content }] : []) : Array.isArray(m.content) ? m.content : []
+    // Empty effort notices must not split a streamed assistant turn.
+    if (m.role === "system" && !blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text)) continue
+    const last = turns[turns.length - 1]
+    if (last?.role === m.role) last.blocks.push(...blocks)
+    else turns.push({ role: m.role, blocks: [...blocks] })
+  }
+
+  const msgs = []
+  const notices = [] // held until the pending tool calls are answered
+  let pending = [] // calls the last reply made, not yet answered
+  const answer = () => {
+    for (const c of pending) msgs.push({ role: TOOL, callID: c.id, text: NO_RESULT })
+    pending = []
+    msgs.push(...notices)
+    notices.length = 0
+  }
+  for (const t of turns) {
+    if (t.role === "assistant") {
+      const own = []
+      const calls = []
+      let mark = false // a tool_use the client marked: the prompt with the calls ends there
+      // a thinking block, for the prompt that follows it: Claude's thinking
+      // goes back with its signature, which Anthropic wants on a tool
+      // loop's next turn (plugins#665), and unsigned thinking to Claude
+      // goes no further, as before. Another model's thinking goes back as
+      // its text alone, never with a signature (plugins#703).
+      let thought = null
+      const take = (p) => {
+        if (thought) [p.thinking, thought] = [thought, null]
+        return p
+      }
+      for (const [i, b] of t.blocks.entries()) {
+        if (b?.type === "text" && typeof b.text === "string") {
+          if (b.text) own.push(take({ role: ASSISTANT, text: b.text, calls: [], cache: marked(b) }))
+          else if (marked(b) && own.length) own[own.length - 1].cache = true
+        } else if (b?.type === "tool_use" && b.name) {
+          calls.push({ id: inID(b.id), name: b.name, args: JSON.stringify(b.input ?? {}) })
+          mark ||= marked(b)
+        } else if (b?.type === "thinking" && claude && !opts.unsigned && typeof b.signature === "string" && b.signature) {
+          // Devin rejects a signed thought on an otherwise empty assistant prompt.
+          // A gateway search can leave adjacent thoughts; keep the last one intact.
+          const next = t.blocks[i + 1]
+          if (next?.type === "thinking" && typeof next.signature === "string" && next.signature) continue
+          if (thought) own.push(take({ role: ASSISTANT, text: "", calls: [] }))
+          thought = { text: typeof b.thinking === "string" ? b.thinking : "", signature: b.signature, type: sigTypeOf(b.signature) }
+        } else if (b?.type === "thinking" && !claude && typeof b.thinking === "string" && b.thinking) {
+          if (thought) own.push(take({ role: ASSISTANT, text: "", calls: [] }))
+          thought = { text: b.thinking }
+        }
+      }
+      if (calls.length) {
+        if (!own.length || (thought && own[own.length - 1].thinking)) own.push({ role: ASSISTANT, text: "", calls: [] })
+        take(own[own.length - 1])
+        own[own.length - 1].calls = calls
+        own[own.length - 1].cache ||= mark
+      } else if (thought && own.length && !own[own.length - 1].thinking) take(own[own.length - 1])
+      // a Gemini reply goes back with its thought signature, on the
+      // prompt with its calls (or its last words), as the devin CLI sends
+      // it (thoughts)
+      const signed = own.length && !opts.unsigned ? thoughtFor(uid, calls, own.map((p) => p.text).join("")) : null
+      if (signed) {
+        const p = own[own.length - 1]
+        p.thinking = { text: p.thinking?.text ?? "", ...signed }
+      }
+      if (!own.length) continue // a turn that only thought
+      answer()
+      msgs.push(...own)
+      pending = [...calls]
+      continue
+    }
+    let held = [] // images ahead of the user's next words in this turn
+    let words = null // the turn's last prompt of the user's own
+    for (const b of t.blocks) {
+      if (b?.type === "tool_result") {
+        // only a call just made is answered, and only once
+        const i = pending.findIndex((c) => c.id === inID(b.tool_use_id))
+        if (i < 0) continue
+        const inner = typeof b.content === "string" ? [{ type: "text", text: b.content }] : Array.isArray(b.content) ? b.content : []
+        const text = inner.filter((x) => x?.type === "text" && x.text).map((x) => x.text).join("\n\n")
+        const images = inner.map(anthropicImage).filter(Boolean)
+        // Devin has no failed mark on a result: it is said in the text, as
+        // magpie's gateway says it on chat completions (failedAsText)
+        const said = text || "(no output)"
+        msgs.push({ role: TOOL, callID: pending[i].id, text: b.is_error ? "Error: " + said : said, images, cache: marked(b) || marked(inner[inner.length - 1]) })
+        pending.splice(i, 1)
+        if (!pending.length) answer()
+        continue
+      }
+      if (b?.type === "text" && typeof b.text === "string") {
+        // a block of white space alone is none: Devin turns a user prompt
+        // of it away (invalid_argument), as it does an empty one
+        if (!b.text.trim()) {
+          if (marked(b) && words) words.cache = true
+          continue
+        }
+        // Devin requires tool results before the next user prompt. A
+        // system notice can arrive first, so hold it until they follow.
+        if (t.role !== "system") answer()
+        words = { role: USER, text: b.text, images: held, cache: marked(b) }
+        held = []
+        if (t.role === "system" && pending.length) notices.push(words)
+        else msgs.push(words)
+        continue
+      }
+      const im = anthropicImage(b)
+      if (!im) continue
+      // an image goes with the words it follows, or the next ones
+      if (words) {
+        words.images.push(im)
+        words.cache ||= marked(b)
+      } else held.push(im)
+    }
+    if (held.length) {
+      answer()
+      msgs.push({ role: USER, text: "", images: held })
+    }
+  }
+  answer()
+  const last = msgs[msgs.length - 1]
+  if (!last || (last.role === ASSISTANT && !last.calls.length)) msgs.push({ role: USER, text: "Please proceed with the task." })
+
+  // the instructions go ahead of the first user prompt, as in build: the
+  // tools' descriptions, then each system block a prompt of its own, as
+  // Anthropic orders them, so a mark on the system covers the tools too
+  const system = []
+  const blocks = typeof req.system === "string" ? [{ type: "text", text: req.system }] : Array.isArray(req.system) ? req.system : []
+  for (const b of blocks) {
+    if (b?.type !== "text" || typeof b.text !== "string") continue
+    const text = b.text.replace(BILLING_LINE, "")
+    if (text.trim()) system.push({ role: USER, text, cache: marked(b) })
+    else if (marked(b) && system.length) system[system.length - 1].cache = true
+  }
+  const f = req.output_config?.format
+  const format = f?.type === "json_schema" ? formatText({ type: "json_schema", schema: f.schema }) : ""
+  if (format) system.push({ role: USER, text: format })
+  let tools = (req.tools ?? [])
+    .filter((t) => (!t?.type || t.type === "custom") && t.name)
+    .map((t) => describedTool({ name: t.name, description: t.description ?? "", schema: objectRoot(t.input_schema) }))
+  if (req.tool_choice?.type === "none") tools = []
+  const described = toolDescriptions(tools)
+  if (described) system.unshift({ role: USER, text: described, cache: false })
+  if (system.length) {
+    const at = msgs.findIndex((m) => m.role === USER)
+    msgs.splice(at < 0 ? 0 : at, 0, ...system)
+  }
+  return encodeRequest(msgs, tools, { max: req.max_tokens, temperature: req.temperature, top_p: req.top_p }, uid, key)
+}
+
+// anthropicError is a failure as Anthropic words one; like errorResponse,
+// it marks nothing of the account.
+function anthropicError({ status, message }) {
+  const type = { 400: "invalid_request_error", 401: "authentication_error", 403: "permission_error", 404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error" }[status] ?? "api_error"
+  return new Response(JSON.stringify({ type: "error", error: { type, message } }), {
+    status,
+    headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" },
+  })
+}
+
+const STOP_REASON = { tool_calls: "tool_use", length: "max_tokens", stop: "end_turn" }
+const anthropicUsage = (t = {}) => ({ input_tokens: t.input ?? 0, output_tokens: t.output ?? 0, cache_read_input_tokens: t.cacheRead ?? 0, cache_creation_input_tokens: t.cacheWrite ?? 0 })
+
+// completeMessages answers a Messages request through GetChatMessage, as
+// Anthropic would: the reply's blocks, its stop reason and the usage with
+// what was read from the cache and written to it.
+async function completeMessages({ key, server, families, keep }, req, signal) {
+  const rt = await roundtrip({ key, server, families, keep }, req, signal, MESSAGES)
+  if (!rt.it) return anthropicError(rt)
+  const it = rt.it
+  const id = "msg_" + randomBytes(12).toString("hex")
+  // a signature is sent on for Claude's thinking only: another model's
+  // thinking stays unsigned, as before, so no path sends it on as Claude's
+  const claude = isClaude(rt.uid)
+
+  if (!req.stream) {
+    const content = []
+    let stop = "end_turn"
+    let usage = anthropicUsage()
+    const block = (type) => {
+      const b = content[content.length - 1]
+      if (b?.type === type && type !== "tool_use") return b
+      const n = type === "text" ? { type, text: "" } : { type, thinking: "", signature: "" }
+      content.push(n)
+      return n
+    }
+    const args = []
+    let sigType = ""
+    for await (const e of it) {
+      if (e.error) return anthropicError(e.error)
+      if (e.text) block("text").text += e.text
+      if (e.reasoning) block("thinking").thinking += e.reasoning
+      // the signature goes on the thinking it signs, the last one
+      if (e.signature && claude) {
+        const t = content.findLast((b) => b.type === "thinking")
+        if (t) t.signature += e.signature
+      }
+      if (e.signatureType) sigType = e.signatureType
+      if (e.tool) {
+        args[e.tool.index] = ""
+        content.push({ type: "tool_use", id: e.tool.id, name: e.tool.name, input: {}, index: e.tool.index })
+      }
+      if (e.args) args[e.args.index] += e.args.text
+      if (e.stop) [stop, usage] = [STOP_REASON[e.stop] ?? "end_turn", anthropicUsage(e.tokens)]
+    }
+    for (const b of content) {
+      if (b.type !== "tool_use") continue
+      try {
+        b.input = JSON.parse(args[b.index] || "{}")
+      } catch {
+        b.input = {}
+      }
+      delete b.index
+    }
+    for (const b of content) if (b.type === "thinking") rememberSigType(b.signature, sigType)
+    return Response.json({ id, type: "message", role: "assistant", model: req.model, content, stop_reason: stop, stop_sequence: null, usage }, { headers: { "X-Magpie-Sign-In": "kept" } })
+  }
+
+  const sse = (event, data) => enc.encode(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`)
+  let began = false
+  let index = -1
+  let open = "" // the kind of the block being sent: text, thinking or tool_use
+  let sig = "" // the signature of the thinking block last sent
+  let sigType = ""
+  const stream = new ReadableStream({
+    async pull(ctl) {
+      if (!began) {
+        began = true
+        ctl.enqueue(sse("message_start", { message: { id, type: "message", role: "assistant", model: req.model, content: [], stop_reason: null, stop_sequence: null, usage: anthropicUsage() } }))
+      }
+      const close = () => {
+        if (open === "thinking") rememberSigType(sig, sigType)
+        if (open) ctl.enqueue(sse("content_block_stop", { index }))
+        open = ""
+      }
+      const start = (kind, content_block) => {
+        close()
+        index++
+        open = kind
+        ctl.enqueue(sse("content_block_start", { index, content_block }))
+      }
+      // a pull that sends nothing isn't pulled again: the events that send
+      // nothing are read past here
+      let r
+      for (;;) {
+        r = await it.next()
+        if (r.done) return ctl.close()
+        const q = r.value
+        if (q.signatureType) {
+          sigType = q.signatureType
+          rememberSigType(sig, sigType)
+          continue
+        }
+        // a signature goes on Claude's thinking block, before its stop, as
+        // Anthropic streams it; one that comes once the block has closed
+        // has no block to go on
+        if (q.signature && !(open === "thinking" && claude)) continue
+        break
       }
       const e = r.value
-      if (e.text) ctl.enqueue(chunk({ content: e.text }))
-      else if (e.reasoning) ctl.enqueue(chunk({ reasoning_content: e.reasoning }))
-      else if (e.tool) ctl.enqueue(chunk({ tool_calls: [{ index: e.tool.index, id: e.tool.id, type: "function", function: { name: e.tool.name, arguments: "" } }] }))
-      else if (e.args) ctl.enqueue(chunk({ tool_calls: [{ index: e.args.index, function: { arguments: e.args.text } }] }))
-      else if (e.stop) ctl.enqueue(chunk({}, e.stop, { usage: e.usage }))
-      else if (e.error) {
-        ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: e.error.message, code: e.error.status } })}\n\n`))
+      if (e.text) {
+        if (open !== "text") start("text", { type: "text", text: "" })
+        ctl.enqueue(sse("content_block_delta", { index, delta: { type: "text_delta", text: e.text } }))
+      } else if (e.reasoning) {
+        if (open !== "thinking") {
+          start("thinking", { type: "thinking", thinking: "", signature: "" })
+          sig = ""
+        }
+        ctl.enqueue(sse("content_block_delta", { index, delta: { type: "thinking_delta", thinking: e.reasoning } }))
+      } else if (e.signature) {
+        sig += e.signature
+        ctl.enqueue(sse("content_block_delta", { index, delta: { type: "signature_delta", signature: e.signature } }))
+      } else if (e.tool) start("tool_use", { type: "tool_use", id: e.tool.id, name: e.tool.name, input: {} })
+      else if (e.args) {
+        if (open === "tool_use") ctl.enqueue(sse("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: e.args.text } }))
+      } else if (e.stop) {
+        close()
+        ctl.enqueue(sse("message_delta", { delta: { stop_reason: STOP_REASON[e.stop] ?? "end_turn", stop_sequence: null }, usage: anthropicUsage(e.tokens) }))
+        ctl.enqueue(sse("message_stop", {}))
+      } else if (e.error) {
+        ctl.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: e.error.message } })}\n\n`))
         ctl.close()
       }
     },
@@ -1790,6 +2647,764 @@ async function complete({ key, server, families }, chat, signal) {
     },
   })
   return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Magpie-Sign-In": "kept" } })
+}
+
+// ---- cache keepalive (plugins#592) -----------------------------------------------
+
+// Devin's prompt cache lasts 5 minutes, and has no longer TTL to ask for
+// (PromptCacheOptions has only type EPHEMERAL). The devin CLI keeps it warm
+// (3000.11.205, cache_keepalive.rs): after a reply it sends the same
+// GetChatMessage again every 285 s, with "continue" at the end and
+// max_tokens 1, which reads the cache and renews it. This is the same,
+// off by default (each ping is billed as a read of the whole context):
+// after a reply that read or wrote the cache for at least half its prompt
+// (warm), up to max pings, until the conversation's next real request, a
+// refusal (401, 402, 429), a ping that leaves more than half its prompt
+// out of the cache, or two pings in a row that read less than half of it
+// from the cache.
+// Unlike the CLI's, it also runs while the user is reading, not only while
+// a tool or subagent works: magpie can't tell those apart, and the issue's
+// reporter wants both. The CLI's ping carries query_label
+// "cache_keepalive" in its trace; this plugin labels no request, so its
+// ping doesn't either.
+const KEEPALIVE = "cache_keepalive"
+const KEEPALIVE_INTERVAL = 285 // seconds
+const KEEPALIVE_MAX = 6
+const KEEPALIVE_KEPT = 32 // conversations kept warm at once; past it the oldest stops
+const KEEPALIVE_STOP = new Set([401, 402, 429])
+
+// timers are what the pings wait on, and the clock they are timed by;
+// tests hand in their own. A timer is unref'd: it never keeps a process or
+// a test running.
+const realTimers = { set: (fn, ms) => setTimeout(fn, ms), clear: (t) => clearTimeout(t), now: () => Date.now() }
+let timers = realTimers
+const now = () => (timers.now ?? Date.now)()
+
+const keeps = new Map() // conversation → {n, misses, timer, ctl}
+
+// keepaliveSettings are the interval (ms) and the most pings, from the
+// plugin's options (cacheKeepaliveInterval in seconds, 30–299;
+// cacheKeepaliveMaxPings, 1–50), else the CLI's interval and 6.
+function keepaliveSettings(options = {}) {
+  const sec = Number(options?.cacheKeepaliveInterval)
+  const max = Number(options?.cacheKeepaliveMaxPings)
+  return {
+    interval: (Number.isFinite(sec) && sec >= 30 && sec <= 299 ? sec : KEEPALIVE_INTERVAL) * 1000,
+    max: Number.isInteger(max) && max >= 1 && max <= 50 ? max : KEEPALIVE_MAX,
+  }
+}
+
+// the headers an agent names its session in, as magpie's gateway reads them;
+// first magpie's own, which tells a plugin's fetch the session the agent
+// named to magpie (the agent's own headers never reach the plugin through
+// magpie: plugins#620)
+const SESSION_HEADERS = ["x-magpie-session", "x-claude-code-session-id", "x-session-id", "session_id", "session-id", "x-opencode-session", "x-session-affinity", "x-conversation-id"]
+
+// Claude Code asks for the next input on the main session. The template is
+// the first text of the final user turn; client instructions can follow it.
+function promptSuggestion(req) {
+  const last = req.messages?.at?.(-1)
+  if (last?.role !== "user") return false
+  const part = Array.isArray(last.content) ? last.content[0] : last.content
+  const text = typeof part === "string" ? part : part?.type === "text" && part.text
+  return typeof text === "string" &&
+    text.startsWith("[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]") &&
+    text.includes("Reply with ONLY the suggestion")
+}
+
+// textsOf is a message's or system's words, without the cache marks a
+// client moves forward as the history grows
+const textsOf = (c) => (typeof c === "string" ? [c] : Array.isArray(c) ? c.map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : b?.type ?? "")) : [])
+
+// keepaliveKey is the conversation a request is of: the session the agent
+// names, the Claude Code subagent it is of (x-claude-code-agent-id, never
+// sent for the lead's own turns), and a hash of what every turn of it
+// shares: the instructions and the tools' names. A subagent's, or Claude
+// Code's permission check's, instructions and tools are their own, so their
+// requests never stop the lead's pings, nor the lead's theirs.
+//
+// The first user message is not part of it: Claude Code Auto's permission
+// check sends the whole history in its first message, which grows on every
+// check, and each check's key was then new, so a check left its older
+// pings running beside its new ones (plugins#620, zelong77). Only a
+// request that names no session is told apart by its first message too,
+// as two conversations could share the rest; there, a first message that
+// grew from one seen before (blocks added, or the last one's text added
+// to) is still that conversation (firstOf).
+function keepaliveKey(req, messages, headers) {
+  let h
+  try {
+    h = new Headers(headers ?? {})
+  } catch {
+    h = new Headers()
+  }
+  const session = SESSION_HEADERS.map((k) => h.get(k)?.trim()).find(Boolean) ?? ""
+  // the Claude Code subagent, as Claude Code names it, or as magpie tells
+  // the plugin it (x-magpie-subagent)
+  const agent = (h.get("x-claude-code-agent-id")?.trim() || h.get("x-magpie-subagent")?.trim()) ?? ""
+  let prefix, first
+  if (messages) {
+    const system = textsOf(req.system).map((t) => t.replace(BILLING_LINE, ""))
+    prefix = [system, (req.tools ?? []).map((t) => t?.name ?? "")]
+    first = textsOf(req.messages?.[0]?.content)
+  } else {
+    const ms = req.messages ?? []
+    const system = ms.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textsOf(m.content))
+    prefix = [system, (req.tools ?? []).map((t) => t?.function?.name ?? "")]
+    first = textsOf(ms.find((m) => m?.role === "user")?.content)
+  }
+  const group = [session, agent, sha(JSON.stringify(prefix))].join("\n")
+  if (session) return group
+  return firstOf(group, first)
+}
+
+const sha = (s) => createHash("sha256").update(s).digest("hex").slice(0, 32)
+
+// firsts are the first messages of the conversations seen without a
+// session, by key: each block's hash but the last's, and the last's length
+// and hash, so a grown message is told without holding its text
+const firsts = new Map() // key → {group, n, blocks: [hash], last: {len, hash}}
+const FIRSTS_KEPT = 256
+
+// firstOf is the key of the conversation, in group, whose first message
+// first is, or grew from (the longest such one), else a new key.
+function firstOf(group, first) {
+  const hashes = first.map(sha)
+  let best, most
+  for (const [id, f] of firsts) {
+    if (f.group !== group || f.n > first.length || (f.n === 0) !== (first.length === 0)) continue
+    if (f.n > 0) {
+      const t = first[f.n - 1]
+      if (f.blocks.some((x, j) => x !== hashes[j]) || t.length < f.last.len || sha(t.slice(0, f.last.len)) !== f.last.hash) continue
+    }
+    if (!best || f.n > most.n || (f.n === most.n && f.last.len > most.last.len)) (best = id), (most = f)
+  }
+  const id = best ?? [group, sha(JSON.stringify(first))].join("\n")
+  const t = first.at(-1) ?? ""
+  firsts.delete(id)
+  firsts.set(id, { group, n: first.length, blocks: hashes.slice(0, -1), last: { len: t.length, hash: sha(t) } })
+  while (firsts.size > FIRSTS_KEPT) firsts.delete(firsts.keys().next().value)
+  return id
+}
+
+// stopKeepalive stops a conversation's pings, one in flight too.
+function stopKeepalive(id) {
+  const k = keeps.get(id)
+  if (!k) return
+  keeps.delete(id)
+  if (k.timer) timers.clear(k.timer)
+  k.ctl?.abort()
+}
+
+function stopAllKeepalive() {
+  for (const id of [...keeps.keys()]) stopKeepalive(id)
+}
+
+// the pings stop with the process that sends them (the plugin host)
+let exitHooked = false
+function hookExit() {
+  if (exitHooked) return
+  exitHooked = true
+  process.once?.("exit", stopAllKeepalive)
+}
+
+// pingOnce sends a ping and reads its status and usage, and why it
+// failed (error).
+async function pingOnce(server, key, body, signal) {
+  let res
+  try {
+    res = await quietFetch(server + CHAT_RPC, { method: "POST", headers: rpcHeaders(key, body), body, signal })
+  } catch (e) {
+    return { status: 0, error: String(e?.message || e || "fetch failed") }
+  }
+  const failed = (e) => ({ status: e.status, error: e.message })
+  if (!res.ok) return failed(failure(res.status, (await res.text().catch(() => "")).slice(0, 1 << 16)))
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  try {
+    for await (const f of frames(res.body)) {
+      if (f.end) {
+        const e = failure(200, dec.decode(f.data))
+        if (e.status >= 300) return failed(e)
+        break
+      }
+      for (const x of fields(f.data)) {
+        if (x.num !== 7 || x.wire !== 2) continue
+        for (const g of fields(x.data)) {
+          if (g.wire !== 0) continue
+          if (g.num === 2) tokens.input = g.n
+          else if (g.num === 3) tokens.output = g.n
+          else if (g.num === 4) tokens.cacheWrite = g.n
+          else if (g.num === 5) tokens.cacheRead = g.n
+        }
+      }
+    }
+  } catch (e) {
+    return { status: 0, error: String(e?.message || e || "the reply broke off") }
+  }
+  return { status: 200, tokens }
+}
+
+// reportPing tells magpie of a ping, for its request log and usage
+// totals (magpie.usage, plugins#592): the pings were invisible there, as
+// they never pass magpie's gateway. They go straight to Devin, as the
+// gateway would re-shape the request and the cache would no longer match.
+// An aborted one (a real request came) went nowhere worth counting; an
+// older magpie, or OpenCode, has no magpie.usage and is told nothing.
+function reportPing(keep, r, ms) {
+  if (!keep.report || r.aborted) return
+  const t = r.tokens ?? {}
+  try {
+    keep.report({ kind: KEEPALIVE, model: keep.model, account: keep.account, input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, status: r.status, ms, error: r.error })
+  } catch {}
+}
+
+// scheduleKeepalive starts a conversation's pings for the request msg
+// just answered, sent at sentAt, in place of any it had.
+//
+// Each ping is timed from when the request before it was sent, the real
+// one's or the ping's own, not from when it was answered: Devin renews its
+// cache when it takes a request, and a reply of 30 to 47 s (Fable over half
+// a million tokens), or a ping of 10 to 20 s, put the next ping past the
+// cache's 5 minutes when it waited its whole interval from the end. Pings
+// 315.9 s or more after the request they followed was sent missed, and
+// each wrote the whole context again (plugins#626, zelong77). One that
+// came back after its interval had passed is followed at once.
+function scheduleKeepalive(keep, key, server, msg, sentAt = now()) {
+  const { id, interval, max } = keep
+  const ping = keepalivePing(msg)
+  if (!ping) return
+  stopKeepalive(id)
+  while (keeps.size >= KEEPALIVE_KEPT) stopKeepalive(keeps.keys().next().value)
+  const body = frame(ping)
+  const k = { n: 0, misses: 0, timer: null, ctl: null }
+  keeps.set(id, k)
+  hookExit()
+  const next = (from) => {
+    k.timer = timers.set(run, Math.max(0, interval - Math.max(0, now() - from)))
+    k.timer?.unref?.()
+  }
+  const run = async () => {
+    k.timer = null
+    if (keeps.get(id) !== k) return
+    k.n++
+    const ctl = (k.ctl = new AbortController())
+    const at = now()
+    const r = await pingOnce(server, key, body, ctl.signal)
+    k.ctl = null
+    reportPing(keep, { ...r, aborted: ctl.signal.aborted }, now() - at)
+    if (keeps.get(id) !== k) return // a real request came, or the switch went off
+    if (KEEPALIVE_STOP.has(r.status)) return stopKeepalive(id)
+    const t = r.tokens
+    const hit = r.status === 200 && t.cacheRead > 0 && t.cacheRead * 2 >= t.input + t.cacheRead + t.cacheWrite
+    // a ping that read little but wrote the rest (the cache had lapsed)
+    // made it warm again, and the next one reads it, so it gets one more;
+    // one that left most of its prompt uncached leaves it as it was, and
+    // every ping after would pay for that part again (plugins#1727)
+    if (r.status === 200 && !warm(t)) return stopKeepalive(id)
+    k.misses = hit ? 0 : k.misses + 1
+    if (k.misses >= 2 || k.n >= max) return stopKeepalive(id)
+    next(at)
+  }
+  next(sentAt)
+}
+
+// warm is whether a request with these tokens (input being what no cache
+// held) left at least half its prompt in the cache, so that the same
+// request again, a ping, reads at least half of it from there. unmarked is
+// what came after the request's last cache mark, which no cache holds
+// whatever the usage says.
+function warm(t = {}, unmarked = 0) {
+  const cached = (t.cacheRead || 0) + (t.cacheWrite || 0)
+  return cached > 0 && cached >= Math.max(t.input || 0, unmarked || 0)
+}
+
+// keptAfter passes a reply's events on, and once it has finished (any stop:
+// a tool call waiting too) schedules the conversation's pings, when the
+// reply left its prompt warm. A request with nothing cached has nothing to
+// keep, and one cached only a short way in (a compaction request whose
+// system is marked, its long conversation after it not) would have each
+// ping send the rest again as ordinary input: 60,000 tokens a ping to keep
+// 6,000 warm (plugins#1727, heyduanping).
+async function* keptAfter(it, keep, { key, server, msg, sentAt }) {
+  for await (const e of it) {
+    if (e.stop && warm(e.tokens, sentOf.get(msg)?.unmarked)) scheduleKeepalive(keep, key, server, msg, sentAt)
+    yield e
+  }
+}
+
+// ---- OpenCode 2 ----------------------------------------------------------------------
+
+// OpenCode 2 asks for a default export with an id and a setup(ctx). The
+// sign-in becomes an integration's oauth methods, the provider and its
+// static model list a provider transform, the account's own list a model
+// transform, and the custom fetch an "sdk" hook that hands the runtime a
+// LanguageModelV3 talking GetChatMessage. A v1 host calls server(), a v2
+// host setup(); each wraps the same code. @opencode/plugin is only types
+// and a define() that returns its argument, so the shape is spelled out
+// here and the package keeps no dependency.
+
+// v2Auth is the v1 auth object a v2 credential answers for live(): {type:
+// "api", key, metadata}. OAuth credentials carry the key in access, key
+// credentials in key; the CLI-sourced one keeps cli in its metadata.
+function v2Auth(value) {
+  if (value?.type === "oauth") return { type: "api", key: value.access, metadata: value.metadata ?? {} }
+  if (value?.type === "key") return { type: "api", key: value.key, metadata: value.metadata ?? {} }
+  return null
+}
+
+// v2Credential is the credential a v1 sign-in's success becomes: an OAuth
+// one (its access the session token, never expiring, the account's name
+// and plan in metadata as the v1 auth saved them).
+function v2Credential(methodID, r) {
+  return { type: "oauth", methodID, refresh: "", access: r.key, expires: 0, metadata: r.metadata }
+}
+
+// v2Chat is the chat completion a LanguageModelV3 call becomes: system
+// messages as system, an assistant's tool calls as tool_calls with the
+// call's input as its arguments JSON, a tool message of the results that
+// follow the calls they answer. A result's text and images go on its own
+// tool message, which build sends to Devin with the images on it (field
+// 10), as a chat's tool message with images goes (#1979): in a user
+// message after it, nothing tied them to the call, and an image-only
+// result read as "(no output)".
+function v2Chat(options, modelID) {
+  const messages = []
+  for (const m of options.prompt ?? []) {
+    if (m.role === "system") {
+      messages.push({ role: "system", content: m.content })
+      continue
+    }
+    if (m.role === "assistant") {
+      let text = ""
+      let reasoning = ""
+      const calls = []
+      for (const p of m.content ?? []) {
+        if (p.type === "text") text += (text ? "\n\n" : "") + p.text
+        // the reply's reasoning, which build sends back to a model that
+        // isn't Claude (plugins#703)
+        else if (p.type === "reasoning" && typeof p.text === "string" && p.text) reasoning += (reasoning ? "\n\n" : "") + p.text
+        else if (p.type === "tool-call")
+          calls.push({ id: p.toolCallId, type: "function", function: { name: p.toolName, arguments: JSON.stringify(p.input ?? {}) } })
+      }
+      if (!text && !calls.length) continue
+      messages.push({ role: "assistant", content: text, ...(reasoning ? { reasoning_content: reasoning } : {}), ...(calls.length ? { tool_calls: calls } : {}) })
+      continue
+    }
+    if (m.role === "tool") {
+      for (const p of m.content ?? []) {
+        if (p.type !== "tool-result") continue
+        const { text, files } = v2ToolParts(p.output)
+        messages.push({ role: "tool", tool_call_id: p.toolCallId, content: files.length ? [{ type: "text", text }, ...files] : text })
+      }
+      continue
+    }
+    if (m.role !== "user") continue
+    const content = []
+    for (const p of m.content ?? []) {
+      if (p.type === "text") content.push({ type: "text", text: p.text })
+      else if (p.type === "file") {
+        const d = v2FileData(p)
+        if (d) content.push({ type: "image_url", image_url: { url: d } })
+      }
+    }
+    if (content.length) messages.push({ role: "user", content })
+  }
+  return {
+    model: modelID,
+    messages,
+    stream: true,
+    max_completion_tokens: options.maxOutputTokens,
+    temperature: options.temperature,
+    top_p: options.topP,
+    reasoning_effort: v2Effort(options),
+    response_format: v2ResponseFormat(options.responseFormat),
+    tools: (options.tools ?? [])
+      .filter((t) => t?.type === "function" && t.name)
+      .map((t) => ({ type: "function", function: { name: t.name, description: t.description ?? "", parameters: t.inputSchema } })),
+    ...(options.toolChoice?.type === "none" ? { tool_choice: "none" } : {}),
+  }
+}
+
+// v2Effort is the reasoning effort a call asks for: the variant's
+// reasoningEffort lands in providerOptions under the provider's key
+// (openai-compatible names it after the provider id).
+function v2Effort(options) {
+  for (const key of Object.keys(options.providerOptions ?? {})) {
+    const e = options.providerOptions[key]?.reasoningEffort
+    if (e) return e
+  }
+  return ""
+}
+
+// v2ToolParts is a tool result's output as its text and its images, as
+// chat image parts.
+function v2ToolParts(output) {
+  if (!output || typeof output !== "object") return { text: String(output ?? ""), files: [] }
+  if (output.type === "text" || output.type === "error")
+    return { text: typeof output.value === "string" ? output.value : JSON.stringify(output.value ?? ""), files: [] }
+  if (output.type === "json") return { text: JSON.stringify(output.value ?? null), files: [] }
+  if (output.type === "content") {
+    const texts = []
+    const files = []
+    for (const p of output.value ?? []) {
+      if (p.type === "text") texts.push(p.text ?? "")
+      else if (p.mediaType?.startsWith("image/")) {
+        const d = v2FileData(p)
+        if (d) files.push({ type: "image_url", image_url: { url: d } })
+        else texts.push("[image]")
+      } else texts.push(`[${p.mediaType || "file"}]`)
+    }
+    return { text: texts.join("\n"), files }
+  }
+  return { text: JSON.stringify(output), files: [] }
+}
+
+// v2FileData is a prompt file part as a data URL, "" for one without
+// bytes.
+function v2FileData(p) {
+  const type = p.mediaType || "application/octet-stream"
+  const d = p.data
+  if (typeof d === "string") return d.startsWith("data:") || d.startsWith("http") ? d : `data:${type};base64,${d}`
+  if (d instanceof Uint8Array) return `data:${type};base64,${Buffer.from(d).toString("base64")}`
+  if (d instanceof URL) return d.href
+  return ""
+}
+
+// v2ResponseFormat is the chat's response_format for the call's.
+function v2ResponseFormat(f) {
+  if (!f || f.type === "text") return undefined
+  if (f.type === "json") return f.schema ? { type: "json_schema", json_schema: { name: f.name || "response", schema: f.schema } } : { type: "json_object" }
+  return undefined
+}
+
+function v2Usage(u = {}) {
+  const cacheRead = u.prompt_tokens_details?.cached_tokens, cacheWrite = u.prompt_tokens_details?.cache_write_tokens
+  return {
+    inputTokens: { total: u.prompt_tokens, noCache: u.prompt_tokens == null ? undefined : u.prompt_tokens - (cacheRead || 0) - (cacheWrite || 0), cacheRead, cacheWrite },
+    outputTokens: { total: u.completion_tokens, text: undefined, reasoning: undefined },
+  }
+}
+
+// devinLanguage is the LanguageModelV3 the sdk hook hands a devin model:
+// its calls go through GetChatMessage as a streamed chat completion.
+// getAuth resolves the account's key at call time so a sign-in, sign-out or
+// account switch since setup is picked up.
+function devinLanguage(modelID, getAuth) {
+  return {
+    specificationVersion: "v3",
+    provider: "devin",
+    modelId: modelID,
+    supportedUrls: {},
+    async doGenerate(options) {
+      const auth = await getAuth()
+      if (!auth?.key) throw new Error("Devin isn't signed in")
+      const { key, server } = await live(auth)
+      const families = await familiesFor(key, server)
+      const chat = v2Chat(options, modelID)
+      chat.stream = false
+      const res = await complete({ key, server, families }, chat, options.abortSignal)
+      const body = await res.json()
+      if (!res.ok) throw new Error(body?.error?.message || `Devin: ${res.status}`)
+      const msg = body.choices?.[0]?.message ?? {}
+      const content = []
+      if (msg.reasoning_content) content.push({ type: "reasoning", text: msg.reasoning_content })
+      if (msg.content) content.push({ type: "text", text: msg.content })
+      for (const c of msg.tool_calls ?? [])
+        content.push({ type: "tool-call", toolCallId: c.id, toolName: c.function?.name, input: c.function?.arguments || "{}" })
+      return {
+        content,
+        finishReason: { unified: body.choices?.[0]?.finish_reason === "tool_calls" ? "tool-calls" : body.choices?.[0]?.finish_reason === "length" ? "length" : "stop", raw: body.choices?.[0]?.finish_reason },
+        usage: v2Usage(body.usage),
+        warnings: [],
+      }
+    },
+    async doStream(options) {
+      const auth = await getAuth()
+      if (!auth?.key) throw new Error("Devin isn't signed in")
+      const { key, server } = await live(auth)
+      const families = await familiesFor(key, server)
+      const chat = v2Chat(options, modelID)
+      const rt = await roundtrip({ key, server, families }, chat, options.abortSignal)
+      if (!rt.it) throw new Error(rt.message || `Devin: ${rt.status}`)
+      const stream = new ReadableStream({
+        // the calls the reply has opened, by the index Devin gives their
+        // args; _open is the one args deltas now belong to
+        _calls: new Map(),
+        _open: -1,
+        _reasoning: false,
+        _text: false,
+        async start(ctl) {
+          ctl.enqueue({ type: "stream-start", warnings: [] })
+        },
+        // reasoning-start and text-start open on their first delta, so a turn
+        // without reasoning announces none.
+        _openReasoning(ctl) {
+          if (this._reasoning) return
+          this._reasoning = true
+          ctl.enqueue({ type: "reasoning-start", id: "r1" })
+        },
+        _openText(ctl) {
+          if (this._text) return
+          this._text = true
+          ctl.enqueue({ type: "text-start", id: "t1" })
+        },
+        _close(ctl) {
+          if (this._reasoning) ctl.enqueue({ type: "reasoning-end", id: "r1" })
+          if (this._text) ctl.enqueue({ type: "text-end", id: "t1" })
+        },
+        async pull(ctl) {
+          for (;;) {
+            const r = await rt.it.next()
+            if (r.done) {
+              this._finish(ctl)
+              return
+            }
+            const e = r.value
+            if (e.text) {
+              this._openText(ctl)
+              return ctl.enqueue({ type: "text-delta", id: "t1", delta: e.text })
+            }
+            if (e.reasoning) {
+              this._openReasoning(ctl)
+              return ctl.enqueue({ type: "reasoning-delta", id: "r1", delta: e.reasoning })
+            }
+            if (e.tool) {
+              this._open = e.tool.index
+              this._calls.set(e.tool.index, { id: e.tool.id, name: e.tool.name, input: "" })
+              ctl.enqueue({ type: "tool-input-start", id: e.tool.id, toolName: e.tool.name })
+              return
+            }
+            if (e.args) {
+              const c = this._calls.get(e.args.index ?? this._open)
+              if (!c) continue
+              c.input += e.args.text
+              ctl.enqueue({ type: "tool-input-delta", id: c.id, delta: e.args.text })
+              return
+            }
+            if (e.stop) {
+              for (const [, c] of this._calls) {
+                ctl.enqueue({ type: "tool-input-end", id: c.id })
+                ctl.enqueue({ type: "tool-call", toolCallId: c.id, toolName: c.name, input: c.input || "{}" })
+              }
+              this._calls.clear()
+              this._close(ctl)
+              ctl.enqueue({ type: "finish", finishReason: { unified: e.stop === "tool_calls" ? "tool-calls" : e.stop === "length" ? "length" : "stop", raw: e.stop }, usage: v2Usage(e.usage) })
+              ctl.close()
+              return
+            }
+            if (e.error) {
+              ctl.enqueue({ type: "error", error: new Error(e.error.message) })
+              ctl.close()
+              return
+            }
+          }
+        },
+        _finish(ctl) {
+          for (const [, c] of this._calls) {
+            ctl.enqueue({ type: "tool-input-end", id: c.id })
+            ctl.enqueue({ type: "tool-call", toolCallId: c.id, toolName: c.name, input: c.input || "{}" })
+          }
+          this._calls.clear()
+          this._close(ctl)
+          ctl.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: v2Usage() })
+          ctl.close()
+        },
+        cancel() {
+          rt.it.return?.()
+        },
+      })
+      return { stream }
+    },
+  }
+}
+
+// v2Models is a listed()'s entries as v2 Model.Info's.
+function v2Models(families, keep, images, free, prices) {
+  return listed(families, keep, images, free, prices).map((m) => ({
+    id: m.id,
+    modelID: m.id,
+    providerID: ID,
+    name: m.name,
+    capabilities: { tools: true, input: m.image ?? seesImages(m.id) ? ["text", "image"] : ["text"], output: ["text"], temperature: true },
+    variants: m.efforts.map((e) => ({ id: e, settings: { reasoningEffort: e } })),
+    time: { released: 0 },
+    cost: [{ input: m.cost?.input ?? 0, output: m.cost?.output ?? 0, cache: { read: m.cost?.cache?.read ?? 0, write: 0 } }],
+    status: "active",
+    enabled: true,
+    limit: { context: m.context, output: m.output },
+  }))
+}
+
+// connKey identifies a connection the way OpenCode does, so a refetched
+// record of the same sign-in isn't taken for a switch.
+function connKey(c) {
+  if (!c) return ""
+  return c.type === "credential" ? `credential:${c.id}` : `env:${c.name}`
+}
+
+// v2Setup is the plugin's v2 half: the integration and its sign-in
+// methods, the provider and its static list, and the sdk hook that serves
+// the account's chats through GetChatMessage.
+async function v2Setup(ctx) {
+  const source = { connection: undefined, auth: null }
+
+  await ctx.integration.transform((editor) => {
+    editor.method.update({
+      integrationID: ID,
+      method: { id: "browser", type: "oauth", label: "Devin (browser)" },
+      async authorize() {
+        const a = await browserSignIn()
+        return {
+          url: a.url,
+          instructions: a.instructions,
+          mode: "auto",
+          callback: a.callback().then((r) => {
+            if (r?.type !== "success") throw new Error(r?.error || "the sign-in failed")
+            return v2Credential("browser", r)
+          }),
+        }
+      },
+      label: (c) => c?.metadata?.email || "Devin",
+    })
+    editor.method.update({
+      integrationID: ID,
+      method: { id: "cli", type: "oauth", label: "Devin CLI's sign-in" },
+      async authorize() {
+        const a = await cliSignIn()
+        return {
+          url: "",
+          instructions: a.instructions,
+          mode: "auto",
+          callback: a.callback().then((r) => {
+            if (r?.type !== "success") throw new Error(r?.error || "the sign-in failed")
+            return v2Credential("cli", r)
+          }),
+        }
+      },
+      label: (c) => c?.metadata?.email || "Devin",
+    })
+    // a key typed in, as the v1 "api" method saves it (v2Auth reads it)
+    editor.method.update({ integrationID: ID, method: { type: "key", label: "Devin API key (cog_…)" } })
+  })
+
+  // authFor resolves the active connection's key each call, so a chat goes
+  // out on the account that is signed in when it is made, not the one setup
+  // saw: a sign-in, a sign-out or a switch of accounts is picked up without
+  // a reload.
+  const authFor = async () => {
+    const connection = await ctx.integration.connection.active(ID)
+    if (!connection) return null
+    const value = await ctx.integration.connection.resolve(connection).catch(() => null)
+    return v2Auth(value)
+  }
+
+  // The provider's list: SNAPSHOT's until the account's own arrives, then
+  // that — so a model the account lists that the snapshot never heard of is
+  // a model "opencode models" shows. The provider transform re-runs on each
+  // reload, reading whatever source.models refresh() last set.
+  await ctx.provider.transform((editor) => {
+    editor.add({
+      info: {
+        id: ID,
+        integrationID: ID,
+        name: "Devin",
+        activation: "auto",
+        // a version suffix keeps AISDKNative from rewriting the package to the
+        // native openai-compatible provider, which the sdk hook can't reach
+        package: "aisdk:@ai-sdk/openai-compatible@2.0.41",
+        settings: { baseURL: BASE },
+      },
+      models: source.models ?? v2Models(familiesOf(SNAPSHOT), [], SNAPSHOT_IMAGES),
+      sourceConnection: source.connection,
+    })
+  })
+
+  // refresh re-reads the account: a sign-in arms the sdk hook, a sign-out
+  // disarms it, and the account's own model list replaces the snapshot's.
+  // Its network asks (images, configs, families) run off the setup path.
+  let refreshing = null
+  let stale = false
+  const refresh = () => {
+    refreshing ??= (async () => {
+      try {
+        const connection = await ctx.integration.connection.active(ID)
+        source.connection = connection
+        if (!connection) {
+          source.auth = null
+          source.models = null
+          await ctx.provider.reload()
+          return
+        }
+        const value = await ctx.integration.connection.resolve(connection).catch(() => null)
+        source.auth = v2Auth(value)
+        if (!source.auth?.key) {
+          source.models = null
+          await ctx.provider.reload()
+          return
+        }
+        const { key, server } = await live(source.auth)
+        const [images, { free, prices }, families] = await Promise.all([
+          imagesFor(key, server).catch(() => null),
+          configsFor(key, server).catch(() => ({})),
+          ownFamilies(key, server).catch(() => null),
+        ])
+        source.models = v2Models(families ?? familiesOf(SNAPSHOT), [], images ?? SNAPSHOT_IMAGES, free, prices)
+        // the account may have signed out or switched while the asks ran:
+        // its list then belongs to the connection the reads answered, so
+        // drop it and take the new account's turn next.
+        if (connKey(await ctx.integration.connection.active(ID)) !== connKey(connection)) {
+          source.models = null
+          stale = true
+          return
+        }
+        await ctx.provider.reload()
+        await ctx.model.reload()
+      } finally {
+        refreshing = null
+        if (stale) {
+          stale = false
+          void refresh()
+        }
+      }
+    })()
+    return refreshing
+  }
+
+  // The models a chat is sent to Devin as, and the key it goes with. The
+  // SDK the package's own factory made is replaced wholesale: every call
+  // goes through GetChatMessage, resolving the active account at call time.
+  await ctx.aisdk.hook(
+    "sdk",
+    (evt) => {
+      if (!source.auth?.key) return
+      evt.sdk = { languageModel: (id) => devinLanguage(id, authFor) }
+    },
+    { providerID: ID },
+  )
+
+  // A sign-in, sign-out or account switch re-reads the account and reloads
+  // the provider list it publishes.
+  if (ctx.event?.subscribe)
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe())
+          if (event?.type === "credential.switched" && event?.data?.integrationID === ID) await refresh()
+      } catch {}
+    })()
+
+  // Setup registers the hooks and returns; the account's first read happens
+  // in the background so Devin being unreachable doesn't stall the host.
+  void refresh()
+}
+
+export default {
+  id: "devin",
+  async setup(ctx) {
+    await v2Setup(ctx)
+  },
+  async server(input, options) {
+    return DevinAuthPlugin(input, options)
+  },
 }
 
 // ---- the plugin ---------------------------------------------------------------------
@@ -1818,11 +3433,12 @@ function userStatus(key, server) {
 // built-in Devin account showed none of this. The day and the week don't
 // count the models Devin says are free (notModels): with them used up,
 // SWE-2 still answers, and magpie sends it to the account.
+const SIGNED_OUT = "Devin's sign-in has expired — sign in again"
 async function usage(key, server, onStatus) {
   const res = await userStatus(key, server)
   const text = await res.text()
   if (res.status === 401 || failure(res.status, text).status === 401)
-    return { error: "Devin's sign-in has expired — sign in again", windows: [] }
+    return { error: SIGNED_OUT, windows: [] }
   if (!res.ok) return { error: failure(res.status, text).message, windows: [] }
   const u = JSON.parse(text || "{}")?.userStatus ?? {}
   await onStatus?.(u)
@@ -1847,9 +3463,18 @@ async function usage(key, server, onStatus) {
     if (hide || ((left === undefined || left === null) && !(quota && at > 0))) continue
     out.windows.push({ name, used: Math.min(100, Math.max(0, 100 - num(left))), span, ...(at > 0 ? { resetsAt: at } : {}) })
   }
+  // with Devin's word on its models unread, which are free is unknown, so
+  // the day and the week count them all (a used-up quota then holds SWE-2
+  // too). Ask in the background so a slow model list doesn't hide quota
+  // GetUserStatus already returned; a later refresh adds free models or
+  // says why the list couldn't be read.
   if (out.windows.length) {
-    const free = await freeIDs(key, server)
+    const free = await freeIDs(key, server, false)
     if (free.length) for (const w of out.windows) w.notModels = free
+    else {
+      const c = await configsFor(key, server, false)
+      if (c.error && !c.at) out.windows.push({ name: "Free models", display: "unknown: Devin's model list couldn't be read (" + c.error + ")", aside: true })
+    }
   }
   const limit = num(st.acuLimit)
   if (limit > 0) {
@@ -1865,8 +3490,8 @@ async function usage(key, server, onStatus) {
 // may ask for them: each variant's own, and each entry of the list that
 // stands for free variants alone (swe-2 for swe-2-high, -medium and -max).
 // None when Devin hasn't said.
-async function freeIDs(key, server) {
-  const c = await configsFor(key, server)
+async function freeIDs(key, server, wait = true) {
+  const c = await configsFor(key, server, wait)
   if (!c.free?.size) return []
   const ids = new Set(c.free)
   for (const m of listed(c.families ?? [], [], {}, c.free)) if (m.free) ids.add(m.id)
@@ -1892,7 +3517,12 @@ async function live(auth) {
   return { key: auth?.key, server: serverOf(auth) }
 }
 
-export async function DevinAuthPlugin({ client } = {}) {
+export async function DevinAuthPlugin({ client, magpie } = {}, options = {}) {
+  // each ping, to magpie's request log (an older magpie has no usage)
+  const report = typeof magpie?.usage === "function" ? (call) => magpie.usage(ID, call) : null
+  // the cache keepalive: magpie's switch, or in OpenCode the plugin's
+  // option cacheKeepalive: true
+  const keepOn = () => magpie?.option?.(ID, KEEPALIVE) === true || options?.cacheKeepalive === true
   return {
     auth: {
       provider: ID,
@@ -1903,26 +3533,62 @@ export async function DevinAuthPlugin({ client } = {}) {
           baseURL: BASE,
           apiKey: auth.key,
           async fetch(input, init = {}) {
-            const now = await getAuth()
-            if (now?.type !== "api" || !now.key) return errorResponse({ status: 401, message: "Devin isn't signed in" })
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
-            if (!/\/chat\/completions$/.test(new URL(url).pathname)) return errorResponse({ status: 404, message: "only chat completions are served" })
+            const path = new URL(url).pathname
+            const messages = /\/messages$/.test(path)
+            const now = await getAuth()
+            if (now?.type !== "api" || !now.key) return (messages ? anthropicError : errorResponse)({ status: 401, message: "Devin isn't signed in" })
+            if (!messages && !/\/chat\/completions$/.test(path)) {
+              const e = { status: 404, message: "only chat completions and messages are served" }
+              return /\/messages\//.test(path) ? anthropicError(e) : errorResponse(e)
+            }
             let chat
             try {
               const b = init.body ?? (input instanceof Request ? await input.clone().text() : undefined)
               chat = JSON.parse(typeof b === "string" ? b : dec.decode(b))
             } catch {
-              return errorResponse({ status: 400, message: "a request that isn't JSON" })
+              return (messages ? anthropicError : errorResponse)({ status: 400, message: "a request that isn't JSON" })
+            }
+            // a real request for a conversation stops its pings; its own
+            // reply starts them again
+            let keep
+            const on = keepOn()
+            if (!on) stopAllKeepalive()
+            else if (!promptSuggestion(chat)) {
+              const id = keepaliveKey(chat, messages, init.headers ?? (input instanceof Request ? input.headers : undefined))
+              stopKeepalive(id)
+              // the model and account the pings are reported as: the
+              // request's, as magpie names them while it is in hand
+              keep = { id, ...keepaliveSettings(options), report, model: chat.model, account: magpie?.account?.(ID) }
             }
             const { key, server } = await live(now)
             const families = await familiesFor(key, server)
-            return complete({ key, server, families }, chat, init.signal)
+            return (messages ? completeMessages : complete)({ key, server, families, keep }, chat, init.signal)
           },
         }
       },
       methods: [
         { type: "oauth", label: "Devin (browser)", authorize: browserSignIn },
         { type: "oauth", label: "Devin CLI's sign-in", authorize: cliSignIn },
+        // a key made in Devin's settings (a service user's cog_…, or a
+        // session token): sent as the sign-ins' token is, never renewed;
+        // the first usage read names the account (syncOrg)
+        { type: "api", label: "Devin API key (cog_…)", placeholder: "cog_…" },
+      ],
+      // magpie's own switches (OpenCode never reads auth.options)
+      options: [
+        {
+          key: KEEPALIVE,
+          label: "Keep the cache warm",
+          description: "Devin keeps a prompt cache for 5 minutes. When on, after a reply the conversation is sent again with max_tokens 1 every 285 s, up to 6 times, so a later turn reads the cache. Each ping is billed as a cache read of the whole context and shown in Usage. Interval and count: Plugins › Options.",
+          labels: { zh: "缓存保活", "zh-TW": "快取保活", ja: "キャッシュを保持", de: "Cache warm halten" },
+          descriptions: {
+            zh: "Devin 的提示词缓存只保留 5 分钟。开启后，每次回复结束会每 285 秒以 max_tokens 1 重发一次对话，最多 6 次，让之后的回合读取缓存而不是重写。每次保活都按整段上下文的缓存读取计费，并在用量里记为「缓存保活」。间隔和次数在插件 › 选项里改。",
+            "zh-TW": "Devin 的提示詞快取只保留 5 分鐘。開啟後，每次回覆結束會每 285 秒以 max_tokens 1 重送一次對話，最多 6 次，讓之後的回合讀取快取而不是重寫。每次保活都以整段上下文的快取讀取計費，並在用量裡記為「快取保活」。間隔和次數在外掛 › 選項裡改。",
+            ja: "Devin のプロンプトキャッシュは 5 分しか保持されません。オンにすると、返信のあと 285 秒ごとに会話を max_tokens 1 で再送し（最大 6 回）、次のターンがキャッシュを読めるようにします。各 ping はコンテキスト全体のキャッシュ読み取りとして課金され、使用量に表示されます。間隔と回数はプラグイン › オプションで変更できます。",
+            de: "Devin hält einen Prompt-Cache nur 5 Minuten. Ist dies an, wird das Gespräch nach einer Antwort alle 285 s mit max_tokens 1 erneut gesendet, bis zu 6-mal. Jeder Ping wird als Cache-Lesen des ganzen Kontexts berechnet und unter Nutzung gezeigt. Intervall und Anzahl: Erweiterungen › Optionen.",
+          },
+        },
       ],
       // magpie's: the plan and how much of its quota is gone. The built-in
       // read none, so no read marks the account or clears it, not even a
@@ -1956,7 +3622,11 @@ export async function DevinAuthPlugin({ client } = {}) {
             } catch {}
           }
         }
-        return { ...(await usage(key, server, syncOrg)), signIn: "kept" }
+        // a key Devin refuses marks the account signed out, so magpie
+        // passes over it and its row offers Sign in again; a clean read
+        // takes the mark off. Any other failure keeps it.
+        const u = await usage(key, server, syncOrg)
+        return { ...u, signIn: u.error === SIGNED_OUT ? "expired" : u.error ? "kept" : "renewed" }
       },
     },
     async config(config) {
@@ -1981,7 +3651,10 @@ export async function DevinAuthPlugin({ client } = {}) {
         const images = await imagesFor(key, server)
         const { free, prices } = await configsFor(key, server)
         const families = await ownFamilies(key, server)
-        if (!families) return withImages(provider.models, listed(familiesOf(SNAPSHOT), Object.keys(provider?.models ?? {}), images))
+        // neither Devin nor the CLI named the account's models: the list
+        // is the snapshot's, so magpie keeps the account's last good list
+        // (and the models the user picked from it) over this one
+        if (!families) return fellBack(withImages(provider.models, listed(familiesOf(SNAPSHOT), Object.keys(provider?.models ?? {}), images)))
         return Object.fromEntries(listed(families, Object.keys(provider?.models ?? {}), images, free, prices).map((m) => [m.id, runtimeModel(m)]))
       },
     },
@@ -1989,4 +3662,4 @@ export async function DevinAuthPlugin({ client } = {}) {
 }
 
 // for tests
-export const _internal = { parseFree, parsePrices, geminiSchema, freeIDs, outID, inID, objectRoot, seesImages, imagesFor, forgetSaid: () => said.clear(), parseModelConfigs, parseConfigFamilies, SNAPSHOT_IMAGES, withImages, forgetImages: () => (seen = null), effortOf, runtimeModel, configModel, live, build, failure, complete, parseFamilies, listed, variantFor, familiesOf, SNAPSHOT, parseStatus, readsHome, tierName, whoOfStatus, whoByKey, success, familiesFor, readCredentials, credentials, fields, frame, PB, events, frames }
+export const _internal = { describedTool, quietFor: (ms) => (QUIET = ms ?? 5 * 60_000), imageType, estimate, windowOf, TOO_LONG_AT, sigTypeOf, forgetSigTypes: () => sigTypes.clear(), forgetThoughts: () => thoughts.clear(), thoughtFor, keepaliveKey, keepaliveSettings, keepalivePing, scheduleKeepalive, warm, sentOf, stopKeepalive, stopAllKeepalive, keeping: () => [...keeps.keys()], useTimers: (t) => (timers = t ?? realTimers), KEEPALIVE, buildMessages, completeMessages, anthropicEffort, encodeMsg, parseFree, parsePrices, geminiSchema, freeIDs, outID, inID, objectRoot, seesImages, imagesFor, forgetSaid: () => said.clear(), parseModelConfigs, parseConfigFamilies, SNAPSHOT_IMAGES, withImages, forgetImages: () => (seen = null), effortOf, runtimeModel, configModel, live, build, failure, complete, parseFamilies, listed, variantFor, familiesOf, SNAPSHOT, parseStatus, readsHome, tierName, whoOfStatus, whoByKey, success, familiesFor, readCredentials, credentials, fields, frame, PB, events, frames, v2Chat, v2ToolParts, v2FileData, v2Effort, v2ResponseFormat, v2Usage, v2Auth, v2Credential, v2Models, devinLanguage, v2Setup, connKey }

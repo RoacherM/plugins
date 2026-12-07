@@ -4,19 +4,22 @@
 // agent copies no file bytes; a checkpoint stores only what changed.
 // Arguments are JSON Schema, so the package needs no dependency.
 //
-// The page shows the trajectory bundled with the package (page/trajectory.js,
-// a labeled sample): the tools never write into the plugin's install
-// folder, so no runtime live file exists there — an update replaces
-// that folder, two hosts sharing one install would race on the file,
-// and an install can be read-only. The live trajectory stays available
-// through the tools (history, status) and through backend.trajectory().
-// See the README's page section.
+// The page's data channel: the plugin host's own localhost-only service
+// (page-service.mjs). A magpie page cannot fetch and cannot read
+// plugin-private files, so the installed page/index.html only navigates
+// its frame to the service, which embeds backend.trajectory() — the
+// page's real commits, branches, storage and dedup accounting, with the
+// real calling agent on each — in the HTML it returns. With no store
+// it serves the empty state; see the README's page section.
 //
 // Backend: a local content-addressed store with the LayerFS model, in
 // layerfs.mjs. The native backend (the real LayerFS SDK) is not shipped
 // in this registry package — the SDK is still not published to npm —
 // and returns once the plugin can pin it as a dependency. See the README.
-import { checkBranch, checkInnerPath, checkProject, checkSourceDir, createBackend } from "./layerfs.mjs"
+import { readdirSync } from "node:fs"
+import { join } from "node:path"
+import { checkBranch, checkInnerPath, checkProject, checkSourceDir, createBackend, storeHome } from "./layerfs.mjs"
+import { resolvePagePort, startPageService } from "./page-service.mjs"
 
 const str = (v, name) => {
   if (typeof v !== "string" || !v) throw new Error(`${name} is a non-empty string`)
@@ -34,16 +37,96 @@ const callingAgent = (ctx) => {
   return typeof a === "string" && a.trim() ? a.trim().slice(0, 40) : ""
 }
 
+// ---- the page's live channel: the host's own service ---------------------
+// The service starts once per plugin instance, at load, store or no
+// store: the installed page jumps its frame to it, and a WebKit frame
+// whose jump is refused keeps showing "Connecting…" for good (0.10.1 and
+// before started it only once a store existed). With no store it serves
+// the page's empty state and builds no backend, so nothing is written
+// under ~ until a tool call makes the first project. The start is off
+// the tool calls' path and every failure is swallowed: a held port or a
+// failed read leaves the tools untouched.
+
 export const LayerfsTools = async (ctx = {}, options = {}) => {
   let backendPromise
-  const backend = () => (backendPromise ??= createBackend(process.env, options))
+  const backend = () => (backendPromise ??= createBackend(process.env, options).catch((error) => {
+    backendPromise = undefined
+    throw error
+  }))
   const execEnabled = () => options?.exec === true || process.env.MAGPIE_LAYERFS_EXEC === "1"
   // A call touches only the state its own operation needs. Reads (history,
-  // resolve, status) change nothing and refresh nothing.
+  // resolve, status) change nothing and start nothing.
   const call = async (fn) => {
     const b = await backend()
     return fn(b)
   }
+  // A new host may start before the retired host releases this port.
+  // Keep one start in flight, and remember a service only after it
+  // actually listens. Retry with backoff, without keeping an otherwise
+  // finished host alive.
+  let service = null
+  let starting = null
+  let retryTimer = null
+  let retryDelay = 1000
+  const retry = () => {
+    if (retryTimer || service?.server.listening) return
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      ensureService().catch(() => { /* the page never blocks a tool */ })
+    }, retryDelay)
+    retryTimer.unref?.()
+    retryDelay = Math.min(retryDelay * 2, 30000)
+  }
+  // What the service serves: the store's trajectory once a store exists,
+  // else an empty recording, so the page shows its empty state (and
+  // reloads itself into the first project) instead of a frame that never
+  // lands. The store is looked for without building the backend: its
+  // constructor is what creates the store's folders, and a user with no
+  // store gets nothing written.
+  const empty = () => ({ projects: [], events: [], generatedAt: new Date().toISOString() })
+  const pageBackend = {
+    trajectory: async () => {
+      try {
+        if (!readdirSync(join(storeHome(), "projects")).length) return empty()
+      } catch {
+        return empty()
+      }
+      return (await backend()).trajectory()
+    },
+  }
+  const ensureService = () => {
+    if (service?.server.listening) return Promise.resolve()
+    if (starting) return starting
+    if (retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+    starting = (async () => {
+      const candidate = startPageService({ backend: pageBackend, port: resolvePagePort(options) })
+      const stopped = () => {
+        if (service !== candidate || candidate.server.listening) return
+        service = null
+        retry()
+      }
+      candidate.server.once("close", stopped)
+      candidate.server.on("error", stopped)
+      if (!await candidate.listening || !candidate.server.listening) {
+        retry()
+        return
+      }
+      service = candidate
+      retryDelay = 1000
+    })().catch(() => {
+      retry()
+    }).finally(() => {
+      starting = null
+    })
+    return starting
+  }
+  ensureService().catch(() => { /* no service: the tools are untouched */ })
+  // A mutating call: the service, up since load, reads the store it
+  // writes on the page's next reload.
+  const mutate = call
 
   return {
     tool: {
@@ -75,7 +158,7 @@ export const LayerfsTools = async (ctx = {}, options = {}) => {
           if (args.source === undefined) throw new Error(
             "source is required: the directory to import when the project is first created — pass the directory the user chose for this project")
           const source = checkSourceDir(str(args.source, "source"), { configDir: ctx.directory })
-          return call((b) => b.provision(project, branch, source, callingAgent(callCtx)))
+          return mutate((b) => b.provision(project, branch, source, callingAgent(callCtx)))
         },
       },
       checkpoint: {
@@ -96,7 +179,7 @@ export const LayerfsTools = async (ctx = {}, options = {}) => {
         async execute(args, callCtx) {
           const project = checkProject(str(args.project, "project"))
           const branch = checkBranch(opt(args.branch, "branch", "main"))
-          return call((b) => b.checkpoint(project, branch, opt(args.message, "message", ""), callingAgent(callCtx)))
+          return mutate((b) => b.checkpoint(project, branch, opt(args.message, "message", ""), callingAgent(callCtx)))
         },
       },
       fork: {
@@ -116,7 +199,7 @@ export const LayerfsTools = async (ctx = {}, options = {}) => {
           const project = checkProject(str(args.project, "project"))
           const branch = checkBranch(str(args.branch, "branch"))
           const from = checkBranch(opt(args.from, "from", "main"))
-          return call((b) => b.fork(project, branch, from, callingAgent(callCtx)))
+          return mutate((b) => b.fork(project, branch, from, callingAgent(callCtx)))
         },
       },
       publish: {
@@ -136,7 +219,7 @@ export const LayerfsTools = async (ctx = {}, options = {}) => {
         async execute(args, callCtx) {
           const project = checkProject(str(args.project, "project"))
           const branch = checkBranch(str(args.branch, "branch"))
-          return call((b) => b.publish(project, branch, { force: args.force === true, agent: callingAgent(callCtx) }))
+          return mutate((b) => b.publish(project, branch, { force: args.force === true, agent: callingAgent(callCtx) }))
         },
       },
       exec: {
@@ -168,7 +251,7 @@ export const LayerfsTools = async (ctx = {}, options = {}) => {
           const command = str(args.command, "command")
           const message = args.message === undefined ? "" : str(args.message, "message")
           const timeoutMs = args.timeoutMs === undefined ? 50000 : Number(args.timeoutMs) || 50000
-          return call((b) => b.exec(project, branch, command, message, timeoutMs, callingAgent(callCtx)))
+          return mutate((b) => b.exec(project, branch, command, message, timeoutMs, callingAgent(callCtx)))
         },
       },
       history: {

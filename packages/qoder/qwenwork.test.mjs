@@ -6,7 +6,7 @@
 // nothing to gateway.qwenwork.cn, usage reads its account-context, and the
 // 503 catalog falls back where a 500 doesn't. Delete a hook and a test
 // here goes red.
-import { test, expect } from "bun:test"
+import { test, expect, setSystemTime } from "bun:test"
 
 const client = { app: { log: async () => {} }, auth: { set: async () => {} }, tui: { showToast: async () => {} }, config: { get: async () => ({ data: {} }) } }
 const load = async (fresh = "") => {
@@ -347,16 +347,20 @@ for (const [shape, wrap] of [["wrapped in data", (v) => ({ data: v })], ["bare",
       if (url === "https://gateway.qwenwork.cn/api/v1/adapter/user/wallets") return new Response(JSON.stringify(wrap(WALLETS)), { status: 200 })
       return new Response("{}", { status: 404 })
     }
+    setSystemTime(new Date("2026-10-25T20:00:00+08:00"))
     try {
       const usage = await pub.auth.usage(async () => pubCred())
       expect(usage.error).toBeUndefined()
       expect(usage.plan).toBe("Free")
       expect(usage.balance).toBe("2098.63 credits (daily 98.6 · long-term 2000)")
-      expect(usage.windows).toBeUndefined()
+      // a balance with no share made up, and the day's wallet next to end
+      // at the moment held (#1784)
+      expect(usage.windows).toEqual([{ name: "Credits", balance: 2098.6336, unit: "credits", display: "2098.63 credits", runsOutAt: "2026-10-25T16:00:00.000Z", runsOut: 98.6035 }])
       const w = seen.find((r) => r.url.endsWith("/api/v1/adapter/user/wallets"))
       expect(w?.headers.Authorization).toBe("Bearer dt")
       expect(seen.some((r) => r.url.includes("/sash/"))).toBe(false)
     } finally {
+      setSystemTime()
       restore()
     }
   })
@@ -373,10 +377,88 @@ test("a personal account's wallets that can't be read leave the balance without 
     const usage = await pub.auth.usage(async () => pubCred())
     expect(usage.error).toBeUndefined()
     expect(usage.balance).toBe("2098.63 credits")
+    expect(usage.windows).toEqual([{ name: "Credits", balance: 2098.6336, unit: "credits", display: "2098.63 credits" }])
   } finally {
     restore()
   }
 })
+
+// #1784: active_wallets.wallets holds each live grant's balance and
+// valid_to. The batch that ends first goes on the balance window as
+// runsOutAt / runsOut, so magpie's expiring and pace-drain routing can see
+// it. usageAt reads a personal account at a moment, with the clock held
+// there, so the dates mean the same in any time zone.
+const usageAt = async (at, wallets, remaining) => {
+  const { pub } = await load()
+  const restore = mock()
+  answer = async (url) => {
+    if (url.includes("/account-context")) return new Response(JSON.stringify({ data: { user: { id: "u1" }, plan: { name: "Free" }, quota: { total: null, used: null, remaining, exceeded: false } } }), { status: 200 })
+    if (url.endsWith("/wallets")) return new Response(JSON.stringify({ data: wallets }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  setSystemTime(new Date(at))
+  try {
+    return await pub.auth.usage(async () => pubCred())
+  } finally {
+    setSystemTime()
+    restore()
+  }
+}
+
+test("the wallets' batch that ends first is on the balance window: the day's before midnight (#1784)", async () => {
+  // the #385 reporter's wallets, read the evening before the daily one ends
+  const usage = await usageAt("2026-10-25T20:00:00+08:00", WALLETS, 2098.6336)
+  expect(usage.balance).toBe("2098.63 credits (daily 98.6 · long-term 2000)")
+  expect(usage.windows).toEqual([{ name: "Credits", balance: 2098.6336, unit: "credits", display: "2098.63 credits", runsOutAt: "2026-10-25T16:00:00.000Z", runsOut: 98.6035 }])
+})
+
+test("a wallet whose valid_to has passed is skipped: the long-term grant is next (#1784)", async () => {
+  const usage = await usageAt("2026-11-01T09:00:00+08:00", WALLETS, 2000)
+  expect(usage.windows[0].runsOutAt).toBe("2026-12-18T11:50:23.140Z")
+  expect(usage.windows[0].runsOut).toBe(2000)
+})
+
+test("the reporter's month and long-term credits: the month's 100 end first, the long-term's after (#1784)", async () => {
+  // PanXinglin's card: 239.49 credits (monthly 100 · long-term 139.49).
+  // The issue gives the balances, not the dates, so these are made up
+  // around the moment held: the month's at its end, the long-term's later.
+  const wallets = {
+    active_wallets: { wallets: [
+      { balance: 139.49, valid_to: "2027-03-01T00:00:00+08:00" },
+      { balance: 100, valid_to: "2026-12-31T23:59:59+08:00" },
+    ] },
+    daily_credits: { total_balance: 0 }, monthly_credits: { total_balance: 100 }, longterm_credits: { total_balance: 139.49 },
+  }
+  const usage = await usageAt("2026-12-01T10:00:00+08:00", wallets, 239.49)
+  expect(usage.balance).toBe("239.49 credits (monthly 100 · long-term 139.49)")
+  expect(usage.windows).toEqual([{ name: "Credits", balance: 239.49, unit: "credits", display: "239.49 credits", runsOutAt: "2026-12-31T15:59:59.000Z", runsOut: 100 }])
+  // once the month's have been spent to 0, the long-term grant is next
+  wallets.active_wallets.wallets[1].balance = 0
+  const spent = await usageAt("2026-12-01T10:00:00+08:00", wallets, 139.49)
+  expect(spent.windows[0].runsOutAt).toBe("2027-02-28T16:00:00.000Z")
+  expect(spent.windows[0].runsOut).toBe(139.49)
+})
+
+test("wallets ending at once are one batch, never more than what is left (#1784)", async () => {
+  const at = "2026-12-31T23:59:59+08:00"
+  const wallets = { active_wallets: { wallets: [{ balance: 60, valid_to: at }, { balance: 50, valid_to: at }, { balance: 500, valid_to: "2027-06-01T00:00:00+08:00" }] } }
+  const usage = await usageAt("2026-12-01T10:00:00+08:00", wallets, 610)
+  expect(usage.windows[0].runsOut).toBe(110)
+  const short = await usageAt("2026-12-01T10:00:00+08:00", wallets, 80)
+  expect(short.windows[0].runsOut).toBe(80)
+})
+
+for (const [why, to] of [["missing", undefined], ["unreadable", "not a date"], ["empty", ""]]) {
+  test(`a live wallet whose valid_to is ${why} leaves the next batch unknown, not never (#1784)`, async () => {
+    const wallets = { active_wallets: { wallets: [{ balance: 100, valid_to: "2026-12-31T23:59:59+08:00" }, { balance: 40, ...(to === undefined ? {} : { valid_to: to }) }] } }
+    const usage = await usageAt("2026-12-01T10:00:00+08:00", wallets, 140)
+    expect(usage.windows).toEqual([{ name: "Credits", balance: 140, unit: "credits", display: "140 credits" }])
+    // an empty wallet's date says nothing either way
+    wallets.active_wallets.wallets[1].balance = 0
+    const empty = await usageAt("2026-12-01T10:00:00+08:00", wallets, 100)
+    expect(empty.windows[0].runsOutAt).toBe("2026-12-31T15:59:59.000Z")
+  })
+}
 
 test("a personal account with nothing left is a spent window, not a share made up (#385)", async () => {
   const { pub } = await load()
@@ -408,6 +490,123 @@ test("the enterprise flagship and a biz account never read the wallets (#385)", 
     expect(biz.windows[0].display).toBe("40 / 100 credits")
     expect(biz.balance).toBe("60 credits")
     expect(seen.some((r) => r.url.includes("/wallets"))).toBe(false)
+  } finally {
+    restore()
+  }
+})
+
+// tnt1223 on Discord: QwenWork's model list answered 403 "User identity
+// could not be verified". What QwenWorkCN.app 1.2.1 does that the plugin
+// didn't: it names itself on every gateway call (openApiJsonRequest), and
+// refreshes a biz account's device token for its own team (refreshDeviceToken).
+test("every QwenWork gateway call names the client, as QwenWork's own does (tnt1223)", async () => {
+  const { pub } = await load()
+  const flow = await pub.auth.methods[0].authorize()
+  const restore = mock()
+  answer = async (url) => {
+    if (url.includes("/api/v1/deviceToken/poll")) return new Response(JSON.stringify({ token: "dt", refresh_token: "dtr", user_id: "u1" }), { status: 200 })
+    if (url.includes("/api/v1/adapter/user/account-context")) return new Response(JSON.stringify({ data: { user: { id: "u1", email: "a@b.cn" }, plan: { name: "Free" }, quota: { total: 100, remaining: 60 } } }), { status: 200 })
+    if (url.includes("/api/v1/deviceToken/refresh")) return new Response(JSON.stringify({ token: "dt2", refresh_token: "dtr2", expires_in: 3600 }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  try {
+    const acct = await flow.callback()
+    await pub.auth.usage(async () => ({ ...acct, type: "oauth", expires: Date.now() - 1_000 }))
+    const calls = seen.filter((r) => r.url.startsWith("https://gateway.qwenwork.cn/api/v1/"))
+    expect(calls.some((r) => r.url.includes("/deviceToken/poll"))).toBe(true)
+    expect(calls.some((r) => r.url.includes("/deviceToken/refresh"))).toBe(true)
+    expect(calls.some((r) => r.url.includes("/account-context"))).toBe(true)
+    for (const r of calls) {
+      expect(r.headers["User-Agent"]).toBe("qoderwork/1.2.1")
+      expect(r.headers["X-QwenWork-Version"]).toBe("1.2.1")
+      expect(r.headers["X-QwenWork-Release-Version"]).toBe("1.2.1-26092107")
+      expect(r.headers["X-QwenWork-Build"]).toBe("26092107")
+      expect(r.headers["X-QwenWork-Platform"]).toBe(process.platform)
+      expect(r.headers["X-QwenWork-Arch"]).toBe(process.arch)
+      expect(r.headers["X-QwenWork-Channel"]).toBe("stable")
+      expect(r.headers["X-Request-Id"]).toMatch(/^[0-9a-f-]{36}$/)
+    }
+    // each call its own request id
+    expect(new Set(calls.map((r) => r.headers["X-Request-Id"])).size).toBe(calls.length)
+  } finally {
+    restore()
+  }
+})
+
+test("Qoder's own gateway calls don't take QwenWork's names", async () => {
+  const mod = await import("./index.mjs")
+  const restore = mock()
+  answer = async () => new Response("{}", { status: 200 })
+  try {
+    await mod.protocol.openapi(mod._internal.SITES.qoder, "/api/v1/userinfo", { token: "t" })
+    expect(Object.keys(seen[0].headers).some((k) => k.startsWith("X-QwenWork"))).toBe(false)
+    expect(seen[0].headers["User-Agent"]).toBeUndefined()
+  } finally {
+    restore()
+  }
+})
+
+test("a biz account is signed in as biz, and its device token refreshed for its own team (tnt1223)", async () => {
+  const { pub } = await load()
+  const flow = await pub.auth.methods[0].authorize()
+  const restore = mock()
+  const bodies = []
+  const saved = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), headers: { ...(init?.headers ?? {}) } })
+    if (String(url).includes("/api/v1/deviceToken/refresh")) {
+      bodies.push(JSON.parse(String(init.body)))
+      return new Response(JSON.stringify({ token: "dt2", refresh_token: "dtr2", expires_in: 3600 }), { status: 200 })
+    }
+    if (String(url).includes("/api/v1/deviceToken/poll")) return new Response(JSON.stringify({ token: "dt", refresh_token: "dtr", user_id: "u1" }), { status: 200 })
+    // the shape fetchUserInfo reads: is_biz on the user, org and team on the organization
+    if (String(url).includes("/api/v1/adapter/user/account-context")) return new Response(JSON.stringify({ code: "200", data: { user: { id: "u1", email: "a@corp.cn", is_biz: true }, organization: { org_id: "o9", team_id: "t7" }, plan: { name: "Team" }, quota: { total: 100, remaining: 60 } } }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  try {
+    const acct = await flow.callback()
+    expect(acct.identity).toBe("biz")
+    expect(acct.teamId).toBe("t7")
+    await pub.auth.usage(async () => ({ ...acct, type: "oauth", expires: Date.now() - 1_000 }))
+    expect(bodies.length).toBe(1)
+    expect(bodies[0]).toEqual({ refresh_token: "dtr", target: "biz", team_id: "t7", client_id: "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb", redirect_uri: "qwenwork-cn://" })
+  } finally {
+    globalThis.fetch = saved
+    restore()
+  }
+})
+
+test("the identity is read as QwenWork's client reads it: biz only with both org and team", async () => {
+  const mod = await import("./index.mjs")
+  const { accountIdentity } = mod._internal
+  expect(accountIdentity({ data: { user: { id: "u", is_biz: true, team_id: "t" }, orgId: "o" } })).toEqual({ identity: "biz", teamId: "t" })
+  expect(accountIdentity({ data: { id: "u", isBiz: true, organization: { id: "o", teamId: "t" } } })).toEqual({ identity: "biz", teamId: "t" })
+  expect(accountIdentity({ data: { user: { id: "u", is_biz: true }, organization: { org_id: "o" } } })).toEqual({})
+  expect(accountIdentity({ data: { user: { id: "u", is_biz: false }, organization: { org_id: "o", team_id: "t" } } })).toEqual({})
+  expect(accountIdentity({ data: { user: { id: "u" } } })).toEqual({})
+  expect(accountIdentity(null)).toEqual({})
+})
+
+test("an enterprise account's refresh carries no redirect_uri, as its sign-in had none", async () => {
+  const mod = await import("./index.mjs")
+  const s = mod.protocol.siteOf(mod._internal.SITES["qwenwork-enterprise"], entCred())
+  expect(mod._internal.deviceRefreshBody(s, "r", entCred())).toEqual({ refresh_token: "r", target: "c" })
+  // and Qoder's sites ask with the token alone
+  expect(mod._internal.deviceRefreshBody(mod._internal.SITES["qoder-cn"], "r", {})).toEqual({ refresh_token: "r" })
+})
+
+test("the identity 403 on the model list says to sign in again (tnt1223)", async () => {
+  const mod = await import("./index.mjs")
+  const restore = mock()
+  // the reporter's bytes
+  answer = async () => new Response(`{"code":"403","message":"User identity could not be verified"}`, { status: 403 })
+  try {
+    const err = await mod._internal.fetchListing(mod._internal.SITES.qwenwork, entCred()).catch((e) => e)
+    expect(err.message).toBe(`QwenWork models: HTTP 403: {"code":"403","message":"User identity could not be verified"} — QwenWork didn't recognise this sign-in's identity; sign in to the account again`)
+    // another 403 is told as it was
+    answer = async () => new Response(`{"code":"403","message":"forbidden"}`, { status: 403 })
+    const other = await mod._internal.fetchListing(mod._internal.SITES.qwenwork, entCred()).catch((e) => e)
+    expect(other.message).toBe(`QwenWork models: HTTP 403: {"code":"403","message":"forbidden"}`)
   } finally {
     restore()
   }

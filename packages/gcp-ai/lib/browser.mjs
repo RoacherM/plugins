@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { access, mkdir, mkdtemp, rm } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { launch } from "./cdp.mjs"
+import { isNavigationContextError, launch } from "./cdp.mjs"
 import { apart, take, wanted } from "./lock.mjs"
 
 // The browser here is the user's own Chrome, started for this plugin alone on a
@@ -30,13 +30,31 @@ export const cacheRoot = () => process.env.XDG_CACHE_HOME
   || (process.platform === "win32" && process.env.LOCALAPPDATA ? process.env.LOCALAPPDATA : join(home(), ".cache"))
 
 export const defaultProfile = () => join(configRoot(), "gcp-auto-profile")
+
+// One Chrome user-data directory can hold several Chrome profiles ("Default",
+// "Profile 1", …), each signed in to its own Google accounts. Without
+// --profile-directory Chrome opens whichever one was used last, so switching
+// profiles by hand changes whose cookies a credit read uses (kidchen94,
+// #667). A profile directory named here is pinned for every window the
+// plugin opens. It is a name inside the user-data directory, never a path.
+export function validateProfileDirectory(value) {
+  if (value === undefined || value === null || value === "") return undefined
+  if (typeof value !== "string" || value.length > 255 || value !== value.trim() || /[\\/\0]/.test(value) || value === "." || value === ".." || value.startsWith("-")) {
+    throw new Error(`Invalid Chrome profile directory: ${JSON.stringify(value)}; use the folder's name inside the profile, such as "Default" or "Profile 1"`)
+  }
+  return value
+}
+const profileDirectoryArgs = (profileDirectory) => {
+  const name = validateProfileDirectory(profileDirectory)
+  return name ? [`--profile-directory=${name}`] : []
+}
 export const expandPath = (value) => resolve(value.startsWith("~/") ? join(home(), value.slice(2)) : value)
 
 export async function safeGoto(page, url, options = { waitUntil: "domcontentloaded", timeout: 60000 }) {
   try {
     await page.goto(url, options)
   } catch (error) {
-    if (!/ERR_ABORTED|frame was detached/i.test(error.message)) throw error
+    if (!/ERR_ABORTED|navigation was replaced by a redirect|frame was detached/i.test(error.message)) throw error
   }
 }
 
@@ -223,9 +241,12 @@ async function stepAside(key, entry) {
 // the read is done and the browser stays, so the next account's read is a tab
 // rather than another Chrome — and it is closed once nothing has asked for a
 // while. Reads on one profile take turns; reads on different profiles do not.
-export async function withPage({ profile = defaultProfile(), headless = true, javaScriptEnabled = true, launchArgs = [] } = {}, use) {
+export async function withPage({ profile = defaultProfile(), profileDirectory, headless = true, javaScriptEnabled = true, launchArgs = [] } = {}, use) {
   const profilePath = expandPath(profile)
-  const key = JSON.stringify([profilePath, headless, javaScriptEnabled, launchArgs])
+  profileDirectory = validateProfileDirectory(profileDirectory)
+  // A browser kept for one Chrome profile is never handed to a read that
+  // pinned another: it holds the other profile's cookies.
+  const key = JSON.stringify([profilePath, headless, javaScriptEnabled, launchArgs, ...(profileDirectory ? [profileDirectory] : [])])
   return serialize(key, async () => {
     let entry = kept.get(key)
     if (entry) {
@@ -239,7 +260,7 @@ export async function withPage({ profile = defaultProfile(), headless = true, ja
       }
     }
     if (!entry) {
-      const handle = await openBrowser({ profile: profilePath, headless, javaScriptEnabled, launchArgs })
+      const handle = await openBrowser({ profile: profilePath, profileDirectory, headless, javaScriptEnabled, launchArgs })
       entry = { handle, browser: handle.context, timer: null, watch: null, lockfile: profileLock(profilePath), takenAt: Date.now() }
       kept.set(key, entry)
       // A Chrome that ends on its own must not stay in the table.
@@ -260,8 +281,11 @@ export async function withPage({ profile = defaultProfile(), headless = true, ja
   })
 }
 
-export async function openBrowser({ profile = defaultProfile(), headless = true, javaScriptEnabled = true, launchArgs = [] } = {}) {
+export async function openBrowser({ profile = defaultProfile(), profileDirectory, headless = true, javaScriptEnabled = true, launchArgs = [] } = {}) {
   const profilePath = expandPath(profile)
+  // The lock stays the user-data directory's: Chrome runs one process per
+  // user-data directory, whichever of its profiles a window shows.
+  const pinned = profileDirectoryArgs(profileDirectory)
   await mkdir(profilePath, { recursive: true, mode: 0o700 })
   let browser
   let downloadsPath
@@ -279,7 +303,7 @@ export async function openBrowser({ profile = defaultProfile(), headless = true,
     // app may not be secure"), and a CDP-driven Chrome is exactly that. The
     // sign-in window is openSignInWindow below, which nothing drives.
     const args = [
-      `--user-data-dir=${profilePath}`,
+      `--user-data-dir=${profilePath}`, ...pinned,
       "--no-first-run", "--no-default-browser-check",
       "--disable-background-networking", "--disable-sync", "--disable-default-apps",
       "--disable-component-update", "--disable-client-side-phishing-detection",
@@ -339,8 +363,9 @@ export async function openBrowser({ profile = defaultProfile(), headless = true,
 // openTab hook also hands URLs to this window without attaching a client, for
 // a caller that has a page to put in front of the person in the window they
 // already have open.
-export async function openSignInWindow({ profile = defaultProfile(), url, headless = false } = {}) {
+export async function openSignInWindow({ profile = defaultProfile(), profileDirectory, url, headless = false } = {}) {
   const profilePath = expandPath(profile)
+  const pinned = profileDirectoryArgs(profileDirectory)
   await mkdir(profilePath, { recursive: true, mode: 0o700 })
   const release = await claimProfile(profilePath)
   let downloadsPath
@@ -351,7 +376,7 @@ export async function openSignInWindow({ profile = defaultProfile(), url, headle
   try {
     downloadsPath = await mkdtemp(join(tmpdir(), "vertex-signin-"))
     const args = [
-      `--user-data-dir=${profilePath}`,
+      `--user-data-dir=${profilePath}`, ...pinned,
       "--no-first-run", "--no-default-browser-check",
       "--disable-background-networking", "--disable-sync", "--disable-default-apps",
       "--disable-component-update", "--disable-client-side-phishing-detection",
@@ -398,7 +423,7 @@ export async function openSignInWindow({ profile = defaultProfile(), url, headle
         if (child.exitCode !== null || child.signalCode !== null) return false
         if (typeof tabUrl !== "string" || !/^(https?|file):\/\//i.test(tabUrl)) return false
         const helper = spawn(await chromeExecutable(), [
-          `--user-data-dir=${profilePath}`,
+          `--user-data-dir=${profilePath}`, ...pinned,
           "--no-first-run", "--no-default-browser-check",
           ...(process.platform === "darwin" ? ["--use-mock-keychain"] : process.platform === "linux" ? ["--password-store=basic"] : []),
           tabUrl,
@@ -424,6 +449,41 @@ export async function openSignInWindow({ profile = defaultProfile(), url, headle
   }
 }
 
+export const CONSOLE_SIGN_IN_REQUIRED = "CONSOLE_SIGN_IN_REQUIRED"
+
+function consoleSessionInPage(includeSignIn = false) {
+  const accountsPage = location.origin === "https://accounts.google.com"
+  if (!accountsPage && location.origin !== "https://console.cloud.google.com") return false
+  if (!document.body || (accountsPage && !includeSignIn)) return false
+  const text = document.body.innerText
+  const login = /Sign in with your Google Account|Sign in to (?:your )?Google Account/i.test(text)
+    || (document.querySelector('input[type="password"], input[name="identifier"]') && (accountsPage || /sign in/i.test(text)))
+    || (accountsPage && /Choose an account/i.test(text))
+  if (login) return includeSignIn ? { signIn: true } : false
+  return !accountsPage && text.trim() ? { text } : false
+}
+
+function checkConsoleAccess(text) {
+  if (/You do not have permission|Permission denied|You need additional access/i.test(text)) {
+    throw new Error("Google Cloud Console permission denied for the signed-in Google account")
+  }
+}
+
+export async function checkConsoleSession(page) {
+  const state = await page.evaluate(consoleSessionInPage, true).catch((error) => {
+    if (page.isClosed()) throw new Error("Google Cloud page closed while checking the session", { cause: error })
+    if (!isNavigationContextError(error)) throw error
+  })
+  if (state?.signIn) {
+    throw Object.assign(new Error("Google session expired. Sign in again in the Chrome profile used for Google Cloud credits."), {
+      code: CONSOLE_SIGN_IN_REQUIRED,
+    })
+  }
+  if (!state?.text) return false
+  checkConsoleAccess(state.text)
+  return true
+}
+
 export async function assertConsoleSession(page, { timeout = 20000 } = {}) {
   if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Console session timeout must be a positive number of milliseconds")
   const deadline = Date.now() + timeout
@@ -431,26 +491,19 @@ export async function assertConsoleSession(page, { timeout = 20000 } = {}) {
     if (page.isClosed()) throw new Error("Google Cloud page closed while checking the session")
     let ready
     try {
-      // A passive sign-in can display the identifier form before returning to
-      // Console. Only a return to Console establishes success; give both forms
-      // and redirects the same bounded grace period without entering anything.
-      ready = await page.waitForFunction(() => {
-        if (location.origin !== "https://console.cloud.google.com" || !document.body) return false
-        const text = document.body.innerText
-        const login = /Sign in with your Google Account|Sign in to (?:your )?Google Account/i.test(text)
-          || (document.querySelector('input[type="password"], input[name="identifier"]') && /sign in/i.test(text))
-        return text.trim() && !login ? { text } : false
-      }, undefined, { timeout: Math.max(1, deadline - Date.now()) })
-      const { text } = await ready.jsonValue()
-      if (/You do not have permission|Permission denied|You need additional access/i.test(text)) throw new Error("Google Cloud Console permission denied for the signed-in Google account")
+      // Give passive redirects the grace period to return to the Console.
+      ready = await page.waitForFunction(consoleSessionInPage, undefined, { timeout: Math.max(1, deadline - Date.now()) })
+      checkConsoleAccess((await ready.jsonValue()).text)
       return
     } catch (error) {
       if (page.isClosed()) throw new Error("Google Cloud page closed while checking the session", { cause: error })
       if (error.name === "TimeoutError") break
-      if (!/Execution context was destroyed|Cannot find context with specified id|frame was detached/i.test(error.message)) throw error
+      if (!isNavigationContextError(error)) throw error
     } finally { await ready?.dispose().catch(() => {}) }
   }
-  throw new Error("Google session expired; automatic sign-in did not return to a signed-in Cloud Console before the timeout. Sign in with the Chrome profile again.")
+
+  if (await checkConsoleSession(page)) return
+  throw Object.assign(new Error("Timed out waiting for the Google Cloud Console"), { name: "TimeoutError" })
 }
 
 // Runs in the page so SPA redirects and asynchronously populated context are
@@ -484,7 +537,7 @@ function projectInConsole(waitForConsole = false) {
 // page without the key has no answer at all and none is invented.
 function accountInPage() {
   const text = document.documentElement?.innerHTML ?? ""
-  const keyed = text.match(/"oPEP7c":"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"/)?.[1]
+  const keyed = text.match(/"oPEP7c"\s*:\s*"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"/)?.[1]
   if (keyed && !/(\.gserviceaccount\.com|@system\.|noreply|no-reply)/i.test(keyed)) return keyed
   return null
 }
@@ -492,6 +545,37 @@ function accountInPage() {
 export async function extractAccount(page, { timeout = 20000 } = {}) {
   const found = await page.waitForFunction(accountInPage, undefined, { timeout }).catch(() => undefined)
   try { return found ? await found.jsonValue() : undefined } finally { await found?.dispose().catch(() => {}) }
+}
+
+// Console's current-session JSON contains both its display email and Gaia ID.
+// These are private page fields, not an OAuth API: accept only top-level
+// identity records with corroborating IDs, never IDs in account-picker arrays
+// or arbitrary text. Conflicting records fail closed if the page changes.
+export async function extractConsoleIdentity(page, { timeout = 20000 } = {}) {
+  const account = await extractAccount(page, { timeout })
+  return page.evaluate((account) => {
+    if (location.origin !== "https://console.cloud.google.com") return { conflict: true }
+    const identities = []
+    for (const script of document.querySelectorAll('script[type="application/json"]')) {
+      let data
+      try { data = JSON.parse(script.textContent) } catch { continue }
+      if (!data || Array.isArray(data) || typeof data.oPEP7c !== "string") continue
+      if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(data.oPEP7c)) continue
+      const ids = [data.W3Yyqf, data.S06Grb, data.qDCSke]
+      if (ids.every((id) => id === undefined)) continue
+      if (!ids.every((id) => typeof id === "string" && /^[0-9]{10,255}$/.test(id))) return { account, conflict: true }
+      if (new Set(ids).size !== 1) return { account, conflict: true }
+      identities.push({ account: data.oPEP7c, subject: ids[0] })
+    }
+    if (!identities.length) return { account }
+    const first = identities[0]
+    if ((account && first.account.toLowerCase() !== account.toLowerCase())
+      || identities.some((identity) => identity.subject !== first.subject
+        || identity.account.toLowerCase() !== first.account.toLowerCase())) {
+      return { account, conflict: true }
+    }
+    return first
+  }, account)
 }
 
 // One page visit answers both questions, so this waits for either signal and

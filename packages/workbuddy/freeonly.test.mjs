@@ -5,6 +5,7 @@
 // reaches the network.
 import { afterEach, expect, test } from "bun:test"
 import { WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin, _internal } from "./index.mjs"
+import { unz } from "./testdata/unz.mjs"
 
 const real = globalThis.fetch
 afterEach(() => (globalThis.fetch = real))
@@ -35,7 +36,7 @@ function serve(config = () => Response.json(CONFIG)) {
   const sent = []
   globalThis.fetch = async (url, init) => {
     const u = String(url)
-    sent.push({ url: u, body: init?.body })
+    sent.push({ url: u, body: unz(init?.body) })
     if (u.endsWith("/v3/config")) return config()
     return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
   }
@@ -58,6 +59,23 @@ for (const [plugin, site, url] of [
     expect(o.default).toBeUndefined()
   })
 
+  // plugins#590 (anewuser6937): the switch read in English in magpie's
+  // Chinese window, and a one-model list looked broken. Its words come in
+  // each of magpie's languages, within magpie's caps (60 and 300), and it
+  // says the list leaves models out while it is on.
+  test(`${site}: says its words in magpie's languages, and that it filters the list`, async () => {
+    const h = await plugin({ client: {} })
+    const o = h.auth.options.find((x) => x.key === _internal.FREE_ONLY)
+    expect(o.filtersModels).toBe(true)
+    for (const lang of ["zh", "zh-TW", "ja", "de"]) {
+      expect(o.labels[lang].length).toBeGreaterThan(0)
+      expect(o.labels[lang].length).toBeLessThanOrEqual(60)
+      expect(o.descriptions[lang]).toContain(site === "workbuddy" ? "WorkBuddy" : "WorkBuddy AI")
+      expect(o.descriptions[lang].length).toBeLessThanOrEqual(300)
+    }
+    expect(o.labels.zh).toBe("仅免费模型")
+  })
+
   test(`${site}: on, the list holds only the free models; off, all of them`, async () => {
     serve()
     const auth = { type: "api", key: KEY }
@@ -66,11 +84,11 @@ for (const [plugin, site, url] of [
     await on.config(cfg)
     expect(Object.keys(await on.provider.models(cfg.provider[site], { auth }))).toEqual(["hy3"])
     const off = await plugin({ client: {}, magpie: magpieWith({}) })
-    expect(Object.keys(await off.provider.models(cfg.provider[site], { auth }))).toEqual(["hy3", "glm-5.3", "hy4-preview", "auto", "claude-sonnet-5"])
+    expect(Object.keys(await off.provider.models(cfg.provider[site], { auth }))).toEqual(["hy3", "glm-5.3", "hy4-preview", "auto", "claude-sonnet-5", "workbuddy-tts", "workbuddy-transcribe"])
     // the other site's switch is its own
     const other = site === "workbuddy" ? "workbuddy-ai" : "workbuddy"
     const theirs = await plugin({ client: {}, magpie: magpieWith({ [other]: { free_only: true } }) })
-    expect(Object.keys(await theirs.provider.models(cfg.provider[site], { auth }))).toHaveLength(5)
+    expect(Object.keys(await theirs.provider.models(cfg.provider[site], { auth }))).toHaveLength(7)
   })
 
   test(`${site}: on, a list that can't be read is a failure, not the built-in list`, async () => {
@@ -119,11 +137,13 @@ for (const [plugin, site, url] of [
     expect(sent.filter((s) => s.url === url)).toHaveLength(0)
   })
 
-  test(`${site}: off, a paid model's request goes as before, the list not read`, async () => {
+  test(`${site}: off, a paid model's request goes as before, the list not read for its price`, async () => {
     const sent = serve()
     const h = await plugin({ client: {}, magpie: magpieWith({}) })
     const opts = await h.auth.loader(async () => ({ type: "api", key: KEY }))
-    expect((await chat(opts, url, "glm-5.3")).status).toBe(200)
+    // the effort named: nothing to read the list for (withDefaultEffort)
+    const res = await opts.fetch(url, { method: "POST", body: JSON.stringify({ model: "glm-5.3", reasoning_effort: "low", stream: true, messages: [{ role: "user", content: "hi" }] }) })
+    expect(res.status).toBe(200)
     expect(sent.map((s) => s.url)).toEqual([url])
   })
 }

@@ -197,11 +197,11 @@ export function isSecretPath(rel) {
 // instead of sweeping a disk into the store.
 export const IMPORT_MAX_FILES = 20000
 export const IMPORT_MAX_BYTES = 512 * 1024 * 1024
-function checkImportLimits(files) {
+function checkImportLimits(files, maxFiles = IMPORT_MAX_FILES) {
   let bytes = 0
   for (const f of files) bytes += f.size
-  if (files.length > IMPORT_MAX_FILES)
-    throw new Error(`source holds ${files.length} files, over the import limit of ${IMPORT_MAX_FILES} — pass the project's own directory, not a parent of it`)
+  if (files.length > maxFiles)
+    throw new Error(`source holds ${files.length} files, over the import limit of ${maxFiles} — pass the project's own directory, not a parent of it`)
   if (bytes > IMPORT_MAX_BYTES)
     throw new Error(`source holds ${bytes} bytes, over the import limit of ${IMPORT_MAX_BYTES} — pass the project's own directory, not a parent of it`)
 }
@@ -224,14 +224,20 @@ function walkSourceFiles(dir) {
     }
   }
   walk(dir, "")
-  return { files, skipped }
+  // Sorted, not readdir order: readdirSync returns the file system's
+  // own order (ext4's hash order on Linux, sorted on APFS), and the
+  // caller reports this list — an unsorted one made the report differ
+  // by OS, dropping a different name on each (#477).
+  return { files, skipped: skipped.sort() }
 }
 
 // The sim backend's import scan: a manifest { rel: { sha, size, mode } }
 // plus the list of secret-shaped paths left out, reported to the caller.
-export function scanImportTree(dir) {
+// maxFiles is for tests: 20,001 real files took 10s to write on a quiet
+// Mac and 34s under a full suite, past the test's 30s budget.
+export function scanImportTree(dir, { maxFiles = IMPORT_MAX_FILES } = {}) {
   const { files, skipped } = walkSourceFiles(dir)
-  checkImportLimits(files)
+  checkImportLimits(files, maxFiles)
   const manifest = {}
   for (const f of files) {
     const buf = readFileSync(f.full)
@@ -353,11 +359,16 @@ export function defaultRoot(home = homedir()) {
 
 // ---- sim backend ---------------------------------------------------------------
 
+// The store's root: MAGPIE_LAYERFS_HOME moves it, otherwise defaultRoot's
+// move-once rule decides (~/.layerfs-tools). The one copy of this rule —
+// the backend and the page's startup check read it here.
+export const storeHome = () => process.env.MAGPIE_LAYERFS_HOME || defaultRoot()
+
 export class SimBackend {
   kind = "sim"
 
   constructor(root) {
-    this.root = root || process.env.MAGPIE_LAYERFS_HOME || defaultRoot()
+    this.root = root || storeHome()
     this.objectsDir = join(this.root, "store", "objects")
     this.projectsDir = join(this.root, "projects")
     this.workspacesDir = join(this.root, "workspaces")
@@ -582,7 +593,9 @@ export class SimBackend {
       ...(created.created ? { projectCreated: true } : {}),
       ...(created.skipped?.length ? {
         importSkipped: created.skipped.length,
-        skippedSecrets: created.skipped.slice(0, 5),
+        // every skipped name, sorted (see walkSourceFiles): the old
+        // slice(0, 5) dropped a different sixth name on each OS.
+        skippedSecrets: created.skipped,
       } : {}),
     }
   }
@@ -753,8 +766,9 @@ export class SimBackend {
   // of every call grew with the history, for a file the page cannot
   // read (its bridge serves a fixed host list) and nothing else did
   // (round-2 review, item 3). Removed in 0.7.1: no tool call creates
-  // or updates a trajectory.json anymore. The page keeps its bundled
-  // sample until the host can serve plugin data to a page.
+  // or updates a trajectory.json anymore. The page is served by the
+  // host with its data embedded (page-service.mjs); the bundled
+  // sample it once shipped is gone.
 
   async resolve(project, branch = "main", inner = "") {
     const headId = this.head(project, branch)

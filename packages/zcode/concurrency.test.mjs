@@ -53,6 +53,10 @@ afterEach(() => {
   globalThis.fetch = real
   answer = null
   BUSY_WAITS.splice(0, BUSY_WAITS.length, ...WAITS)
+  // a reply a test leaves unread keeps its Start Plan slot (startGate)
+  _internal.startGate.lanes.clear()
+  _internal.startGate.narrow.clear()
+  _internal.startGate.now = () => Date.now()
 })
 
 const jwt = ["{}", JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })].map((s) => Buffer.from(s).toString("base64url")).join(".") + ".sig"
@@ -180,4 +184,14 @@ test("the account's cap is declared, and declared as the same number twice", asy
   const hooks = await ZCodeAuthPlugin({ client: { auth: { set: async () => {} } } })
   expect(hooks.auth.maxConcurrency).toBe(DEFAULT_CONCURRENCY)
   expect(pkg.magpie.maxConcurrency).toBe(DEFAULT_CONCURRENCY)
+})
+
+test("no accounts at once are declared, so magpie uses every account", async () => {
+  // mathfournity on X: with maxAccounts two, a user's other gift accounts
+  // sat in reserve. The address's Start Plan requests in flight are held
+  // instead (inflight.test.mjs), over every account
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  const hooks = await ZCodeAuthPlugin({ client: { auth: { set: async () => {} } } })
+  expect(hooks.auth.maxAccounts).toBeUndefined()
+  expect(pkg.magpie.maxAccounts).toBeUndefined()
 })
